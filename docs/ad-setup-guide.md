@@ -49,13 +49,25 @@ https://www.magitaku.com/trial/line?utm_source=instagram&utm_medium=paid&utm_cam
 
 **広告の遷移先 URL**:
 ```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=line_ad_spring_2026&utm_source=line&utm_medium=paid&utm_campaign=spring_2026
+https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=キャンペーン名&utm_content=クリエイティブID
 ```
 
 **LINE 広告マネージャーでの設定**:
 - キャンペーンの目的: **ウェブサイトへのアクセス**（友だち追加ではない）
 - ランディングページ URL: 上記の URL
+- `ref=line_ad` は固定。クリエイティブの区別は `utm_content` で行う
 - ※ 友だち追加広告（CPF）だと `/auth/line` を経由しないため追跡不可
+
+**例**:
+```
+春キャンペーン クリエイティブA:
+  ?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=spring_2026&utm_content=creative_a
+
+春キャンペーン クリエイティブB:
+  ?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=spring_2026&utm_content=creative_b
+```
+
+**分析**: ファネルダッシュボードで `line_ad` の行をクリック → クリエイティブ別（`utm_content`）の内訳が展開される
 
 ---
 
@@ -105,8 +117,7 @@ https://liff.line.me/2009591295-rjyKeZFV?redirect=https://www.magitaku.com/trial
 | ref_code | 用途 | 備考 |
 |----------|------|------|
 | ig_profile | IG プロフィールリンク | link.magical-pass.com/line 経由 |
-| ig_reel_ad_spring | IG リール広告 春キャンペーン | LP 未経由で直接友だち追加する場合用 |
-| line_ad_spring_2026 | LINE 広告 春キャンペーン | トラフィック広告 |
-| lp_line_cta | LP `/trial/line` の友だち追加ボタン | IG広告 → LP 経由の流入はここに集約。クリエイティブ別は metadata で分析 |
+| lp_line_cta | LP `/trial/line` の友だち追加ボタン | IG広告 → LP 経由の流入はここに集約。クリエイティブ別は `utm_content` で分析 |
+| line_ad | LINE 広告 | クリエイティブ別は `utm_content` で分析 |
 
 ※ 新しい流入経路は管理画面から追加可能
