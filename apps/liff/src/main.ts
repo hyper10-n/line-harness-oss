@@ -198,6 +198,7 @@ async function linkAndAddFlow() {
           idToken: rawIdToken,
           lineUserId: profile.userId,
           displayName: profile.displayName,
+          isFriend: friendship.friendFlag,
           ref: tracking.ref,
           gclid: tracking.gclid,
           fbclid: tracking.fbclid,

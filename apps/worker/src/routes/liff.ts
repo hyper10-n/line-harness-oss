@@ -394,6 +394,7 @@ liffRoutes.post('/api/liff/link-with-tracking', async (c) => {
       idToken?: string | null;
       lineUserId?: string | null;
       displayName?: string | null;
+      isFriend?: boolean;
       ref?: string | null;
       gclid?: string | null;
       fbclid?: string | null;
@@ -451,6 +452,15 @@ liffRoutes.post('/api/liff/link-with-tracking', async (c) => {
       // Re-fetch: if INSERT was ignored (concurrent webhook created the row), we get the existing record
       friend = (await getFriendByLineUserId(db, lineUserId))!;
       isNewFriend = true;
+    }
+
+    // Sync is_following from LIFF's getFriendship() result
+    if (body.isFriend && !friend.is_following) {
+      await db
+        .prepare('UPDATE friends SET is_following = 1, updated_at = ? WHERE id = ?')
+        .bind(jstNow(), friend.id)
+        .run();
+      friend = { ...friend, is_following: 1 };
     }
 
     // Attribution tracking (same logic as /auth/callback)
