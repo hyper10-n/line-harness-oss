@@ -2,11 +2,20 @@
 
 各広告チャネルでどの URL を設定するかのまとめ。
 
+## 流入経路の登録
+
+新しい広告や投稿を出す前に、管理画面で流入経路（entry_route）を登録する。
+
+**管理画面**: https://line-harness-admin-f1k.pages.dev/affiliates
+→ 「+ 流入経路を追加」ボタンから ref コードと表示名を登録
+
+登録すると、ファネル集計や流入経路分析に表示される。
+
 ---
 
 ## IG リール広告（Meta 広告マネージャー）
 
-**導線**: 広告タップ → LP → LP 内の「公式LINE友だち追加」ボタン → `/auth/line` → LINE 友だち追加
+**導線**: 広告タップ → LP (`/trial/line`) → LP 内の「公式LINE友だち追加」ボタン → `/auth/line` → LINE 友だち追加
 
 **広告の CTA リンク先**:
 ```
@@ -31,22 +40,6 @@ https://www.magitaku.com/trial/line?utm_source=instagram&utm_medium=paid&utm_cam
   npx wrangler d1 execute line-crm -c apps/worker/wrangler.toml --remote \
     --command="SELECT display_name, ref_code, json_extract(metadata, '$.utm_content') as creative FROM friends WHERE ref_code = 'lp_line_cta'"
   ```
-
----
-
-## IG リール広告 → 友だち追加直行（LP を経由しない場合）
-
-**導線**: 広告タップ → `/auth/line` → LINE 友だち追加
-
-**広告の CTA リンク先**:
-```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=ig_reel_ad_spring&utm_source=instagram&utm_medium=paid&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&fbclid={{fbclid}}
-```
-
-**Meta 広告マネージャーでの設定**:
-- 目的: トラフィック（ウェブサイト）
-- リンク先 URL: 上記の URL
-- `{{campaign.name}}`, `{{ad.name}}`, `{{fbclid}}` は Meta の動的パラメータ。自動置換される
 
 ---
 
@@ -85,23 +78,11 @@ https://link.magical-pass.com/line
 
 投稿ごとに異なる ref_code を使うことで、どの投稿からの流入か識別できる。
 
-**投稿に貼る URL**:
-```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=ig_organic_春tips
-```
-
-**ref_code 命名規則**: `ig_organic_{投稿の識別子}`
-
-**新しい投稿を出すたびに**:
-1. ref_code を決める（例: `ig_organic_summer_tips`）
-2. entry_routes に登録:
-   ```bash
-   curl -s -X POST "https://line-crm-worker.shu-takagi.workers.dev/api/entry-routes" \
-     -H "Authorization: Bearer fdc7b2266b6039815de0ec10e0380fafa54579f5aed9b551fab4f4b787efc248" \
-     -H "Content-Type: application/json" \
-     -d '{"refCode": "ig_organic_summer_tips", "name": "IG 夏Tips投稿"}'
-   ```
-3. 投稿のリンクに `/auth/line?ref=ig_organic_summer_tips` を設定
+**手順**:
+1. 管理画面（https://line-harness-admin-f1k.pages.dev/affiliates）で流入経路を登録
+   - ref コード: `ig_organic_summer_tips`（命名規則: `ig_organic_{投稿の識別子}`）
+   - 表示名: `IG 夏Tips投稿`
+2. 表示された URL をコピーして投稿のリンクに設定
 
 ---
 
@@ -121,11 +102,11 @@ https://liff.line.me/2009591295-rjyKeZFV?redirect=https://www.magitaku.com/trial
 
 ## ref_code 一覧（登録済み）
 
-| ref_code | 用途 | entry_route 名 |
-|----------|------|---------------|
-| ig_profile | IG プロフィールリンク | IGプロフィール |
-| ig_reel_ad_spring | IG リール広告 春キャンペーン | IG広告 春キャンペーン |
-| line_ad_spring_2026 | LINE 広告 春キャンペーン | LINE広告 春キャンペーン |
-| lp_a_line_cta | LP-A LINE バリアント CTA | LP LINE CTA (lp_a_line_cta) |
-| lp_b_line_cta | LP-B LINE バリアント CTA | LP LINE CTA (lp_b_line_cta) |
-| lp_c_line_cta | LP-C LINE バリアント CTA | LP LINE CTA (lp_c_line_cta) |
+| ref_code | 用途 | 備考 |
+|----------|------|------|
+| ig_profile | IG プロフィールリンク | link.magical-pass.com/line 経由 |
+| ig_reel_ad_spring | IG リール広告 春キャンペーン | LP 未経由で直接友だち追加する場合用 |
+| line_ad_spring_2026 | LINE 広告 春キャンペーン | トラフィック広告 |
+| lp_line_cta | LP `/trial/line` の友だち追加ボタン | IG広告 → LP 経由の流入はここに集約。クリエイティブ別は metadata で分析 |
+
+※ 新しい流入経路は管理画面から追加可能
