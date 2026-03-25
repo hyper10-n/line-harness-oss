@@ -117,6 +117,22 @@ lp-c-line: https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=lp_c_lin
 
 ---
 
+### 7. ファネルダッシュボード（管理画面）
+
+**担当**: 開発者
+**内容**: 管理画面に `/funnel` ページを追加。チャネル別のファネル可視化。
+
+**機能**:
+- 期間選択（from / to）
+- チャネル別のステップ表示（友だち追加 → LP訪問 → トライアル申込 → 契約）
+- 各ステップの人数と転換率
+- まるみえ（https://marumie.team-mir.ai）のようなビジュアルファネル表示
+- `GET /api/analytics/funnel` を呼び出して描画
+
+**対象**: `apps/web/src/app/funnel/page.tsx`（新規）
+
+---
+
 ## 依存関係
 
 ```
@@ -126,6 +142,7 @@ lp-c-line: https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=lp_c_lin
 タスク 4 (CNAME 削除)        ─── いつでも実行可
 タスク 5 (LP CTA 変更)       ─── いつでも実行可
 タスク 6 (Git + CI/CD)       ─── いつでも実行可（早めに推奨）
+タスク 7 (ファネルダッシュボード) ─── いつでも実行可（API は完成済み）
 ```
 
 ## 参考情報
