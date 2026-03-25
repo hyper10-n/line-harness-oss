@@ -87,7 +87,7 @@ curl -s -H "Authorization: Bearer fdc7b2266b6039815de0ec10e0380fafa54579f5aed9b5
 
 ---
 
-### 5. `/trial/line` LP の CTA リンク先を変更
+### 5. `/trial/line` LP の CTA リンク先を変更 — Done
 
 **担当**: 開発者
 **現状**: LINE バリアント LP（`/trial/line`, `/trial/b/line`, `/trial/c/line`）の CTA が `page.line.me/921jlozu?oat_content=url&openQrModal=true` に直リンクしている。これだと LINE Harness を経由しないため、流入追跡ができない。
@@ -106,19 +106,14 @@ lp-c-line: https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=lp_c_lin
 
 ---
 
-### 6. line-mp リポジトリの Git + CI/CD 設定
+### 6. line-mp リポジトリの Git + CI/CD 設定 — Done
 
-**担当**: 開発者
-**現状**: line-mp リポジトリはローカルで変更しただけで、リモートへの push や自動デプロイの仕組みがない。手動で `pnpm deploy:worker` / `npx wrangler pages deploy` している。
-
-**やること**:
-- GitHub リポジトリを作成（private）
-- ローカルの変更をコミット & push
-- CI/CD を設定:
-  - Worker: GitHub Actions or Cloudflare Pages の Git 連携で `pnpm deploy:worker` を自動実行
-  - LIFF: Cloudflare Pages の Git 連携（push → 自動ビルド・デプロイ）
-  - 管理画面: 同上
-- `.env` や シークレットは CI/CD の環境変数で管理
+- GitHub: `MagicAlPass/line-harness`（private）
+- upstream: `Shudesu/line-harness-oss`（OSS）
+- CI/CD: GitHub Actions（`.github/workflows/deploy.yml`）
+  - main push → typecheck → Worker / LIFF / 管理画面を並行デプロイ
+- Secrets: `CLOUDFLARE_API_TOKEN`
+- Variables: `VITE_LIFF_ID`, `VITE_API_URL`, `VITE_BOT_BASIC_ID`, `VITE_LP_VISIT_POINT_ID`, `NEXT_PUBLIC_API_URL`
 
 ---
 
