@@ -1,0 +1,26 @@
+{
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git -C /Users/ShuTakagi/Development/magicalpass status)",
+      "Bash(git -C /Users/ShuTakagi/Development/magicalpass diff)",
+      "Bash(git -C /Users/ShuTakagi/Development/magicalpass log --oneline -5)"
+    ]
+  },
+  "enabledPlugins": {
+    "feature-dev@claude-plugins-official": true,
+    "code-simplifier@claude-plugins-official": true,
+    "code-review@claude-plugins-official": true,
+    "security-guidance@claude-plugins-official": true,
+    "commit-commands@claude-plugins-official": true,
+    "pr-review-toolkit@claude-plugins-official": true,
+    "frontend-design@claude-plugins-official": true,
+    "gopls-lsp@claude-plugins-official": true,
+    "typescript-lsp@claude-plugins-official": true,
+    "serena@claude-plugins-official": true,
+    "learning-output-style@claude-plugins-official": true,
+    "context7@claude-plugins-official": true
+  }
+}
