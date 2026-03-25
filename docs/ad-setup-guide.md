@@ -6,21 +6,31 @@
 
 ## IG リール広告（Meta 広告マネージャー）
 
-**導線**: 広告タップ → LP → LP 内の「公式LINEから申し込み」ボタン → LINE 友だち追加
+**導線**: 広告タップ → LP → LP 内の「公式LINE友だち追加」ボタン → `/auth/line` → LINE 友だち追加
 
-**広告の CTA リンク先**: LP のURL（変更なし）
-```
-https://www.magitaku.com/trial/line
-```
-
-**LP 内の友だち追加ボタン**: 自動で `/auth/line?ref=lp_a_line_cta` に向く（コード変更済み）
-
-**LP に広告パラメータを引き継ぎたい場合**:
+**広告の CTA リンク先**:
 ```
 https://www.magitaku.com/trial/line?utm_source=instagram&utm_medium=paid&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&fbclid={{fbclid}}
 ```
-※ 現状の LP コードでは UTM パラメータの CTA への引き継ぎは未実装。
-  LP → `/auth/line` にはまだ渡されない。必要なら追加開発。
+
+**Meta 広告マネージャーでの設定**:
+- 目的: トラフィック（ウェブサイト）
+- リンク先 URL: 上記の URL
+- `{{campaign.name}}`, `{{ad.name}}`, `{{fbclid}}` は Meta の動的パラメータ。自動置換される
+
+**トラッキングの仕組み**:
+1. ユーザーが広告をタップ → LP に `?utm_source=instagram&utm_content=リール動画A` 等が付く
+2. LP 内の「公式LINE友だち追加」ボタンが UTM パラメータを `/auth/line` に引き継ぐ（実装済み）
+3. `/auth/line?ref=lp_line_cta&utm_source=instagram&utm_content=リール動画A` で友だち追加
+4. `friends.metadata` に `{"utm_source":"instagram","utm_campaign":"春キャンペーン","utm_content":"リール動画A","fbclid":"xxx"}` が保存される
+
+**分析**:
+- ファネル API では `ref=lp_line_cta` として集計される（LP 経由の友だち追加は全てここ）
+- **クリエイティブ別の分析** は `friends.metadata` の `utm_content` で絞り込む:
+  ```bash
+  npx wrangler d1 execute line-crm -c apps/worker/wrangler.toml --remote \
+    --command="SELECT display_name, ref_code, json_extract(metadata, '$.utm_content') as creative FROM friends WHERE ref_code = 'lp_line_cta'"
+  ```
 
 ---
 
