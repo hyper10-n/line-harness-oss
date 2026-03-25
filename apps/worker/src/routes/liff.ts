@@ -446,7 +446,7 @@ liffRoutes.post('/api/liff/link-with-tracking', async (c) => {
           `INSERT OR IGNORE INTO friends (id, line_user_id, display_name, is_following, metadata, created_at, updated_at)
            VALUES (?, ?, ?, 0, '{}', ?, ?)`,
         )
-        .bind(id, lineUserId, body.displayName || verified.name || null, now, now)
+        .bind(id, lineUserId, body.displayName || null, now, now)
         .run();
       // Re-fetch: if INSERT was ignored (concurrent webhook created the row), we get the existing record
       friend = (await getFriendByLineUserId(db, lineUserId))!;
@@ -509,7 +509,7 @@ liffRoutes.post('/api/liff/link-with-tracking', async (c) => {
       if (!userId) {
         const newUser = await createUser(db, {
           email,
-          displayName: body.displayName || verified.name,
+          displayName: body.displayName,
         });
         userId = newUser.id;
       }
