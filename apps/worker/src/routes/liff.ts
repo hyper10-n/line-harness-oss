@@ -750,6 +750,90 @@ liffRoutes.get('/api/analytics/funnel', async (c) => {
   }
 });
 
+/**
+ * GET /api/analytics/funnel/:refCode/creatives — breakdown by utm_content within a ref_code
+ */
+liffRoutes.get('/api/analytics/funnel/:refCode/creatives', async (c) => {
+  try {
+    const db = c.env.DB;
+    const refCode = c.req.param('refCode');
+    const from = c.req.query('from');
+    const to = c.req.query('to');
+
+    const fromJst = from ? `${from}T00:00:00.000+09:00` : null;
+    let toJst: string | null = null;
+    if (to) {
+      const toDate = new Date(`${to}T00:00:00+09:00`);
+      toDate.setDate(toDate.getDate() + 1);
+      const y = toDate.getFullYear();
+      const m = String(toDate.getMonth() + 1).padStart(2, '0');
+      const d = String(toDate.getDate()).padStart(2, '0');
+      toJst = `${y}-${m}-${d}T00:00:00.000+09:00`;
+    }
+
+    const dateFilter = fromJst && toJst
+      ? 'AND ft.first_tracked_at >= ? AND ft.first_tracked_at < ?'
+      : '';
+
+    const sql = `
+      WITH first_touch AS (
+        SELECT rt.friend_id, MIN(rt.created_at) AS first_tracked_at
+        FROM ref_tracking rt
+        GROUP BY rt.friend_id
+      ),
+      cohort AS (
+        SELECT f.id AS friend_id, f.is_following, json_extract(f.metadata, '$.utm_content') AS creative
+        FROM friends f
+        INNER JOIN first_touch ft ON ft.friend_id = f.id
+        WHERE f.ref_code = ? ${dateFilter}
+      )
+      SELECT
+        COALESCE(c.creative, '(不明)') AS creative,
+        COUNT(DISTINCT CASE WHEN c.is_following = 1 THEN c.friend_id END) as friend_adds,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'lp_visit' THEN ce.friend_id END) as lp_visits,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'trial_signup' THEN ce.friend_id END) as trial_signups,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'contract' THEN ce.friend_id END) as contracts
+      FROM cohort c
+      LEFT JOIN conversion_events ce ON ce.friend_id = c.friend_id
+      LEFT JOIN conversion_points cp ON ce.conversion_point_id = cp.id
+      GROUP BY c.creative
+      ORDER BY friend_adds DESC
+    `;
+
+    const bindings = fromJst && toJst ? [refCode, fromJst, toJst] : [refCode];
+    const rows = await db.prepare(sql).bind(...bindings).all<{
+      creative: string;
+      friend_adds: number;
+      lp_visits: number;
+      trial_signups: number;
+      contracts: number;
+    }>();
+
+    return c.json({
+      success: true,
+      data: {
+        refCode,
+        creatives: (rows.results ?? []).map((r) => {
+          const fa = r.friend_adds;
+          return {
+            creative: r.creative,
+            friendAdds: fa,
+            lpVisits: r.lp_visits,
+            trialSignups: r.trial_signups,
+            contracts: r.contracts,
+            lpVisitRate: fa > 0 ? Math.round((r.lp_visits / fa) * 1000) / 1000 : 0,
+            trialRate: fa > 0 ? Math.round((r.trial_signups / fa) * 1000) / 1000 : 0,
+            contractRate: fa > 0 ? Math.round((r.contracts / fa) * 1000) / 1000 : 0,
+          };
+        }),
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/analytics/funnel/:refCode/creatives error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
 // POST /api/links/wrap - wrap a URL with LIFF redirect proxy
 liffRoutes.post('/api/links/wrap', async (c) => {
   try {

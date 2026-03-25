@@ -1,12 +1,23 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, Fragment } from 'react'
 import Header from '@/components/layout/header'
 import { fetchApi } from '@/lib/api'
 
 interface FunnelEntry {
   refCode: string
   name: string
+  friendAdds: number
+  lpVisits: number
+  trialSignups: number
+  contracts: number
+  lpVisitRate: number
+  trialRate: number
+  contractRate: number
+}
+
+interface CreativeEntry {
+  creative: string
   friendAdds: number
   lpVisits: number
   trialSignups: number
@@ -51,6 +62,9 @@ export default function FunnelPage() {
   const [to, setTo] = useState(defaults.to)
   const [data, setData] = useState<FunnelData | null>(null)
   const [loading, setLoading] = useState(true)
+  const [expandedRef, setExpandedRef] = useState<string | null>(null)
+  const [creatives, setCreatives] = useState<CreativeEntry[]>([])
+  const [creativesLoading, setCreativesLoading] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -69,6 +83,28 @@ export default function FunnelPage() {
   }, [from, to])
 
   useEffect(() => { load() }, [load])
+
+  const handleRowClick = async (refCode: string) => {
+    if (expandedRef === refCode) {
+      setExpandedRef(null)
+      setCreatives([])
+      return
+    }
+    setExpandedRef(refCode)
+    setCreativesLoading(true)
+    try {
+      const params = new URLSearchParams()
+      if (from) params.set('from', from)
+      if (to) params.set('to', to)
+      const res = await fetchApi<{ success: boolean; data: { creatives: CreativeEntry[] } }>(
+        `/api/analytics/funnel/${encodeURIComponent(refCode)}/creatives?${params.toString()}`
+      )
+      setCreatives(res.data.creatives)
+    } catch {
+      setCreatives([])
+    }
+    setCreativesLoading(false)
+  }
 
   // Aggregate totals
   const totals = data?.funnel.reduce(
@@ -179,27 +215,85 @@ export default function FunnelPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-200">
-                  {data.funnel.map((entry) => (
-                    <tr key={entry.refCode} className="hover:bg-gray-50">
-                      <td className="px-4 py-3">
-                        <div className="text-sm font-medium text-gray-900">{entry.name}</div>
-                        <div className="text-xs text-gray-400 font-mono">{entry.refCode}</div>
-                      </td>
-                      <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.friendAdds.toLocaleString()}</td>
-                      <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.lpVisits.toLocaleString()}</td>
-                      <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.trialSignups.toLocaleString()}</td>
-                      <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.contracts.toLocaleString()}</td>
-                      <td className="px-4 py-3 text-right">
-                        <RateBadge rate={entry.lpVisitRate} />
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <RateBadge rate={entry.trialRate} />
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <RateBadge rate={entry.contractRate} />
-                      </td>
-                    </tr>
-                  ))}
+                  {data.funnel.map((entry) => {
+                    const isExpanded = expandedRef === entry.refCode
+                    return (
+                      <Fragment key={entry.refCode}>
+                        <tr
+                          className="hover:bg-gray-50 cursor-pointer"
+                          onClick={() => handleRowClick(entry.refCode)}
+                        >
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-2">
+                              <span className={`text-xs text-gray-400 transition-transform ${isExpanded ? 'rotate-90' : ''}`}>▶</span>
+                              <div>
+                                <div className="text-sm font-medium text-gray-900">{entry.name}</div>
+                                <div className="text-xs text-gray-400 font-mono">{entry.refCode}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.friendAdds.toLocaleString()}</td>
+                          <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.lpVisits.toLocaleString()}</td>
+                          <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.trialSignups.toLocaleString()}</td>
+                          <td className="px-4 py-3 text-right text-sm font-semibold text-gray-900">{entry.contracts.toLocaleString()}</td>
+                          <td className="px-4 py-3 text-right">
+                            <RateBadge rate={entry.lpVisitRate} />
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <RateBadge rate={entry.trialRate} />
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <RateBadge rate={entry.contractRate} />
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr>
+                            <td colSpan={8} className="px-6 py-4 bg-gray-50">
+                              {creativesLoading ? (
+                                <p className="text-sm text-gray-400">読み込み中...</p>
+                              ) : creatives.length === 0 ? (
+                                <p className="text-sm text-gray-400">クリエイティブ別データがありません（utm_content 未設定の流入のみ）</p>
+                              ) : (
+                                <div>
+                                  <p className="text-xs font-semibold text-gray-500 uppercase mb-3">
+                                    クリエイティブ別内訳（utm_content）
+                                  </p>
+                                  <table className="w-full">
+                                    <thead>
+                                      <tr className="text-xs text-gray-400">
+                                        <th className="text-left pb-2 font-medium">クリエイティブ</th>
+                                        <th className="text-right pb-2 font-medium">友だち追加</th>
+                                        <th className="text-right pb-2 font-medium">LP訪問</th>
+                                        <th className="text-right pb-2 font-medium">トライアル</th>
+                                        <th className="text-right pb-2 font-medium">契約</th>
+                                        <th className="text-right pb-2 font-medium">LP訪問率</th>
+                                        <th className="text-right pb-2 font-medium">申込率</th>
+                                        <th className="text-right pb-2 font-medium">契約率</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-gray-200">
+                                      {creatives.map((cr) => (
+                                        <tr key={cr.creative} className="text-sm">
+                                          <td className="py-2 text-gray-700 font-medium">{cr.creative}</td>
+                                          <td className="py-2 text-right text-gray-900">{cr.friendAdds}</td>
+                                          <td className="py-2 text-right text-gray-900">{cr.lpVisits}</td>
+                                          <td className="py-2 text-right text-gray-900">{cr.trialSignups}</td>
+                                          <td className="py-2 text-right text-gray-900">{cr.contracts}</td>
+                                          <td className="py-2 text-right"><RateBadge rate={cr.lpVisitRate} /></td>
+                                          <td className="py-2 text-right"><RateBadge rate={cr.trialRate} /></td>
+                                          <td className="py-2 text-right"><RateBadge rate={cr.contractRate} /></td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    )
+                  })}
                 </tbody>
                 <tfoot className="bg-gray-50 border-t-2 border-gray-300">
                   <tr>
