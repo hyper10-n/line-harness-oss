@@ -6,6 +6,9 @@ export interface Friend {
   picture_url: string | null;
   status_message: string | null;
   is_following: number;
+  user_id: string | null;
+  ref_code: string | null;
+  score: number;
   metadata: string;
   created_at: string;
   updated_at: string;
@@ -29,7 +32,7 @@ export async function getFriends(
         `SELECT f.*
          FROM friends f
          INNER JOIN friend_tags ft ON ft.friend_id = f.id
-         WHERE ft.tag_id = ?
+         WHERE ft.tag_id = ? AND f.is_following = 1
          ORDER BY f.created_at DESC
          LIMIT ? OFFSET ?`,
       )
@@ -41,6 +44,7 @@ export async function getFriends(
   const result = await db
     .prepare(
       `SELECT * FROM friends
+       WHERE is_following = 1
        ORDER BY created_at DESC
        LIMIT ? OFFSET ?`,
     )
@@ -143,7 +147,7 @@ export async function updateFriendFollowStatus(
 
 export async function getFriendCount(db: D1Database): Promise<number> {
   const row = await db
-    .prepare(`SELECT COUNT(*) as count FROM friends`)
+    .prepare(`SELECT COUNT(*) as count FROM friends WHERE is_following = 1`)
     .first<{ count: number }>();
   return row?.count ?? 0;
 }

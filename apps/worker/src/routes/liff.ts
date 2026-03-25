@@ -35,6 +35,8 @@ liffRoutes.get('/auth/line', (c) => {
   const utmSource = c.req.query('utm_source') || '';
   const utmMedium = c.req.query('utm_medium') || '';
   const utmCampaign = c.req.query('utm_campaign') || '';
+  const utmContent = c.req.query('utm_content') || '';
+  const utmTerm = c.req.query('utm_term') || '';
   const liffUrl = c.env.LIFF_URL;
   const channelId = c.env.LINE_LOGIN_CHANNEL_ID;
   const baseUrl = new URL(c.req.url).origin;
@@ -47,13 +49,17 @@ liffRoutes.get('/auth/line', (c) => {
   if (gclid) liffParams.set('gclid', gclid);
   if (fbclid) liffParams.set('fbclid', fbclid);
   if (utmSource) liffParams.set('utm_source', utmSource);
+  if (utmMedium) liffParams.set('utm_medium', utmMedium);
+  if (utmCampaign) liffParams.set('utm_campaign', utmCampaign);
+  if (utmContent) liffParams.set('utm_content', utmContent);
+  if (utmTerm) liffParams.set('utm_term', utmTerm);
   const liffTarget = liffParams.toString()
     ? `${liffUrl}?${liffParams.toString()}`
     : liffUrl;
 
   // Build OAuth URL (for desktop fallback)
   // Pack all tracking params into state so they survive the OAuth redirect
-  const state = JSON.stringify({ ref, redirect, gclid, fbclid, utmSource, utmMedium, utmCampaign });
+  const state = JSON.stringify({ ref, redirect, gclid, fbclid, utmSource, utmMedium, utmCampaign, utmContent, utmTerm });
   const encodedState = btoa(state);
   const loginUrl = new URL('https://access.line.me/oauth2/v2.1/authorize');
   loginUrl.searchParams.set('response_type', 'code');
@@ -85,6 +91,8 @@ liffRoutes.get('/auth/callback', async (c) => {
   let utmSource = '';
   let utmMedium = '';
   let utmCampaign = '';
+  let utmContent = '';
+  let utmTerm = '';
   try {
     const parsed = JSON.parse(atob(stateParam));
     ref = parsed.ref || '';
@@ -94,6 +102,8 @@ liffRoutes.get('/auth/callback', async (c) => {
     utmSource = parsed.utmSource || '';
     utmMedium = parsed.utmMedium || '';
     utmCampaign = parsed.utmCampaign || '';
+    utmContent = parsed.utmContent || '';
+    utmTerm = parsed.utmTerm || '';
   } catch {
     // ignore
   }
@@ -184,7 +194,7 @@ liffRoutes.get('/auth/callback', async (c) => {
     let userId: string | null = null;
 
     // Check if already linked
-    const existingUserId = (friend as unknown as Record<string, unknown>).user_id as string | null;
+    const existingUserId = friend.user_id;
     if (existingUserId) {
       userId = existingUserId;
     } else {
@@ -243,6 +253,8 @@ liffRoutes.get('/auth/callback', async (c) => {
     if (utmSource) adMeta.utm_source = utmSource;
     if (utmMedium) adMeta.utm_medium = utmMedium;
     if (utmCampaign) adMeta.utm_campaign = utmCampaign;
+    if (utmContent) adMeta.utm_content = utmContent;
+    if (utmTerm) adMeta.utm_term = utmTerm;
 
     if (Object.keys(adMeta).length > 0) {
       const existingMeta = await db
@@ -256,9 +268,17 @@ liffRoutes.get('/auth/callback', async (c) => {
         .run();
     }
 
-    // Redirect or show completion
+    // Redirect or show completion (validate redirect target to prevent open redirect)
     if (redirect) {
-      return c.redirect(redirect);
+      try {
+        const redirectUrl = new URL(redirect);
+        const allowedHosts = ['magical-pass.jp', 'www.magical-pass.jp', 'order.magical-pass.app'];
+        const origin = new URL(c.req.url).hostname;
+        if (allowedHosts.includes(redirectUrl.hostname) || redirectUrl.hostname === origin) {
+          return c.redirect(redirect);
+        }
+      } catch { /* invalid URL */ }
+      // Fall through to completion page if redirect is invalid or not allowed
     }
 
     return c.html(completionPage(displayName, pictureUrl, ref));
@@ -290,7 +310,7 @@ liffRoutes.post('/api/liff/profile', async (c) => {
         id: friend.id,
         displayName: friend.display_name,
         isFollowing: Boolean(friend.is_following),
-        userId: (friend as unknown as Record<string, unknown>).user_id ?? null,
+        userId: friend.user_id,
       },
     });
   } catch (err) {
@@ -316,7 +336,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         id_token: body.idToken,
-        client_id: c.env.LINE_CHANNEL_ID,
+        client_id: c.env.LINE_LOGIN_CHANNEL_ID,
       }),
     });
 
@@ -334,10 +354,10 @@ liffRoutes.post('/api/liff/link', async (c) => {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
-    if ((friend as unknown as Record<string, unknown>).user_id) {
+    if (friend.user_id) {
       return c.json({
         success: true,
-        data: { userId: (friend as unknown as Record<string, unknown>).user_id, alreadyLinked: true },
+        data: { userId: friend.user_id, alreadyLinked: true },
       });
     }
 
@@ -363,6 +383,146 @@ liffRoutes.post('/api/liff/link', async (c) => {
     });
   } catch (err) {
     console.error('POST /api/liff/link error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/liff/link-with-tracking - link + attribution tracking (mobile funnel)
+liffRoutes.post('/api/liff/link-with-tracking', async (c) => {
+  try {
+    const body = await c.req.json<{
+      idToken?: string | null;
+      lineUserId?: string | null;
+      displayName?: string | null;
+      ref?: string | null;
+      gclid?: string | null;
+      fbclid?: string | null;
+      utmSource?: string | null;
+      utmMedium?: string | null;
+      utmCampaign?: string | null;
+      utmContent?: string | null;
+      utmTerm?: string | null;
+    }>();
+
+    // Resolve lineUserId: prefer ID token verification, fall back to direct lineUserId
+    let lineUserId: string | null = null;
+    let email: string | null = null;
+
+    if (body.idToken) {
+      const verifyRes = await fetch('https://api.line.me/oauth2/v2.1/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          id_token: body.idToken,
+          client_id: c.env.LINE_LOGIN_CHANNEL_ID,
+        }),
+      });
+      if (verifyRes.ok) {
+        const verified = await verifyRes.json<{ sub: string; email?: string; name?: string }>();
+        lineUserId = verified.sub;
+        email = verified.email || null;
+      }
+    }
+
+    // Fallback: use lineUserId directly (from liff.getProfile().userId)
+    if (!lineUserId && body.lineUserId) {
+      lineUserId = body.lineUserId;
+    }
+
+    if (!lineUserId) {
+      return c.json({ success: false, error: 'idToken or lineUserId is required' }, 400);
+    }
+
+    const db = c.env.DB;
+
+    // Find or create friend (is_following=0 for provisional records)
+    let friend = await getFriendByLineUserId(db, lineUserId);
+    let isNewFriend = false;
+    if (!friend) {
+      const id = crypto.randomUUID();
+      const now = jstNow();
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO friends (id, line_user_id, display_name, is_following, metadata, created_at, updated_at)
+           VALUES (?, ?, ?, 0, '{}', ?, ?)`,
+        )
+        .bind(id, lineUserId, body.displayName || verified.name || null, now, now)
+        .run();
+      // Re-fetch: if INSERT was ignored (concurrent webhook created the row), we get the existing record
+      friend = (await getFriendByLineUserId(db, lineUserId))!;
+      isNewFriend = true;
+    }
+
+    // Attribution tracking (same logic as /auth/callback)
+    const ref = body.ref || '';
+    if (ref) {
+      // First-touch ref_code
+      await db
+        .prepare('UPDATE friends SET ref_code = ? WHERE id = ? AND ref_code IS NULL')
+        .bind(ref, friend.id)
+        .run();
+
+      const route = await getEntryRouteByRefCode(db, ref);
+
+      await recordRefTracking(db, {
+        refCode: ref,
+        friendId: friend.id,
+        entryRouteId: route?.id ?? null,
+        sourceUrl: null,
+      });
+
+      if (route?.tag_id) {
+        await addTagToFriend(db, friend.id, route.tag_id);
+      }
+    }
+
+    // Save ad metadata
+    const adMeta: Record<string, string> = {};
+    if (body.gclid) adMeta.gclid = body.gclid;
+    if (body.fbclid) adMeta.fbclid = body.fbclid;
+    if (body.utmSource) adMeta.utm_source = body.utmSource;
+    if (body.utmMedium) adMeta.utm_medium = body.utmMedium;
+    if (body.utmCampaign) adMeta.utm_campaign = body.utmCampaign;
+    if (body.utmContent) adMeta.utm_content = body.utmContent;
+    if (body.utmTerm) adMeta.utm_term = body.utmTerm;
+
+    if (Object.keys(adMeta).length > 0) {
+      const existingMeta = await db
+        .prepare('SELECT metadata FROM friends WHERE id = ?')
+        .bind(friend.id)
+        .first<{ metadata: string }>();
+      const merged = { ...JSON.parse(existingMeta?.metadata || '{}'), ...adMeta };
+      await db
+        .prepare('UPDATE friends SET metadata = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(merged), jstNow(), friend.id)
+        .run();
+    }
+
+    // User linking (same as /api/liff/link)
+    let linkedUserId = friend.user_id;
+    if (!linkedUserId) {
+      let userId: string | null = null;
+      if (email) {
+        const existingUser = await getUserByEmail(db, email);
+        if (existingUser) userId = existingUser.id;
+      }
+      if (!userId) {
+        const newUser = await createUser(db, {
+          email,
+          displayName: body.displayName || verified.name,
+        });
+        userId = newUser.id;
+      }
+      await linkFriendToUser(db, friend.id, userId);
+      linkedUserId = userId;
+    }
+
+    return c.json({
+      success: true,
+      data: { userId: linkedUserId, isNewFriend },
+    });
+  } catch (err) {
+    console.error('POST /api/liff/link-with-tracking error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
@@ -398,11 +558,11 @@ liffRoutes.get('/api/analytics/ref-summary', async (c) => {
       }>();
 
     const totalFriendsRes = await db
-      .prepare(`SELECT COUNT(*) as count FROM friends`)
+      .prepare(`SELECT COUNT(*) as count FROM friends WHERE is_following = 1`)
       .first<{ count: number }>();
 
     const friendsWithRefRes = await db
-      .prepare(`SELECT COUNT(*) as count FROM friends WHERE ref_code IS NOT NULL AND ref_code != ''`)
+      .prepare(`SELECT COUNT(*) as count FROM friends WHERE ref_code IS NOT NULL AND ref_code != '' AND is_following = 1`)
       .first<{ count: number }>();
 
     const totalFriends = totalFriendsRes?.count ?? 0;
@@ -455,7 +615,7 @@ liffRoutes.get('/api/analytics/ref/:refCode', async (c) => {
           rt.created_at as tracked_at
         FROM friends f
         LEFT JOIN ref_tracking rt ON f.id = rt.friend_id AND rt.ref_code = ?
-        WHERE f.ref_code = ?
+        WHERE f.ref_code = ? AND f.is_following = 1
         ORDER BY rt.created_at DESC`,
       )
       .bind(refCode, refCode)
@@ -480,6 +640,102 @@ liffRoutes.get('/api/analytics/ref/:refCode', async (c) => {
     });
   } catch (err) {
     console.error('GET /api/analytics/ref/:refCode error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+/**
+ * GET /api/analytics/funnel — funnel report by ref_code
+ *
+ * Query params:
+ *   ?from=YYYY-MM-DD  — cohort start (inclusive, JST)
+ *   ?to=YYYY-MM-DD    — cohort end (exclusive next day, JST)
+ */
+liffRoutes.get('/api/analytics/funnel', async (c) => {
+  try {
+    const db = c.env.DB;
+    const from = c.req.query('from');
+    const to = c.req.query('to');
+
+    // Convert date strings to JST boundaries
+    const fromJst = from ? `${from}T00:00:00.000+09:00` : null;
+    // to is exclusive: "2026-03-31" means < 2026-04-01
+    let toJst: string | null = null;
+    if (to) {
+      const toDate = new Date(`${to}T00:00:00+09:00`);
+      toDate.setDate(toDate.getDate() + 1);
+      const y = toDate.getFullYear();
+      const m = String(toDate.getMonth() + 1).padStart(2, '0');
+      const d = String(toDate.getDate()).padStart(2, '0');
+      toJst = `${y}-${m}-${d}T00:00:00.000+09:00`;
+    }
+
+    const dateFilter = fromJst && toJst
+      ? 'AND ft.first_tracked_at >= ? AND ft.first_tracked_at < ?'
+      : '';
+    const dateBindings = fromJst && toJst ? [fromJst, toJst] : [];
+
+    const sql = `
+      WITH first_touch AS (
+        SELECT rt.friend_id, MIN(rt.created_at) AS first_tracked_at
+        FROM ref_tracking rt
+        GROUP BY rt.friend_id
+      ),
+      cohort AS (
+        SELECT f.id AS friend_id, f.ref_code, f.is_following
+        FROM friends f
+        INNER JOIN first_touch ft ON ft.friend_id = f.id
+        WHERE 1=1 ${dateFilter}
+      )
+      SELECT
+        er.ref_code,
+        er.name,
+        COUNT(DISTINCT CASE WHEN c.is_following = 1 THEN c.friend_id END) as friend_adds,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'lp_visit' THEN ce.friend_id END) as lp_visits,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'trial_signup' THEN ce.friend_id END) as trial_signups,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'contract' THEN ce.friend_id END) as contracts
+      FROM entry_routes er
+      LEFT JOIN cohort c ON c.ref_code = er.ref_code
+      LEFT JOIN conversion_events ce ON ce.friend_id = c.friend_id
+      LEFT JOIN conversion_points cp ON ce.conversion_point_id = cp.id
+      WHERE er.is_active = 1 OR er.ref_code IN (SELECT DISTINCT ref_code FROM friends WHERE ref_code IS NOT NULL)
+      GROUP BY er.ref_code, er.name
+    `;
+
+    const stmt = db.prepare(sql);
+    const bound = dateBindings.length > 0 ? stmt.bind(...dateBindings) : stmt;
+    const rows = await bound.all<{
+      ref_code: string;
+      name: string;
+      friend_adds: number;
+      lp_visits: number;
+      trial_signups: number;
+      contracts: number;
+    }>();
+
+    return c.json({
+      success: true,
+      data: {
+        from: from || null,
+        to: to || null,
+        funnel: (rows.results ?? []).map((r) => {
+          const fa = r.friend_adds;
+          return {
+            refCode: r.ref_code,
+            name: r.name,
+            friendAdds: fa,
+            lpVisits: r.lp_visits,
+            trialSignups: r.trial_signups,
+            contracts: r.contracts,
+            lpVisitRate: fa > 0 ? Math.round((r.lp_visits / fa) * 1000) / 1000 : 0,
+            trialRate: fa > 0 ? Math.round((r.trial_signups / fa) * 1000) / 1000 : 0,
+            contractRate: fa > 0 ? Math.round((r.contracts / fa) * 1000) / 1000 : 0,
+          };
+        }),
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/analytics/funnel error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });

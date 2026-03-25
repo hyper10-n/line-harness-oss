@@ -10,6 +10,7 @@ export async function authMiddleware(c: Context<Env>, next: Next): Promise<Respo
     path === '/docs' ||
     path === '/openapi.json' ||
     path === '/api/affiliates/click' ||
+    path === '/api/conversions/public-track' ||
     path.startsWith('/t/') ||
     path.startsWith('/api/liff/') ||
     path.startsWith('/auth/') ||

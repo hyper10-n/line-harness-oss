@@ -167,4 +167,59 @@ conversions.get('/api/conversions/report', async (c) => {
   }
 });
 
+// POST /api/conversions/public-track - public endpoint for lp_visit only (no auth)
+conversions.post('/api/conversions/public-track', async (c) => {
+  try {
+    const body = await c.req.json<{
+      conversionPointId: string;
+      friendId: string;
+    }>();
+
+    if (!body.conversionPointId || !body.friendId) {
+      return c.json(
+        { success: false, error: 'conversionPointId and friendId are required' },
+        400,
+      );
+    }
+
+    const db = c.env.DB;
+
+    // Validate conversion point exists and is lp_visit only
+    const point = await getConversionPointById(db, body.conversionPointId);
+    if (!point) {
+      return c.json({ success: false, error: 'Conversion point not found' }, 400);
+    }
+    if (point.event_type !== 'lp_visit') {
+      return c.json({ success: false, error: 'Only lp_visit events are allowed on this endpoint' }, 403);
+    }
+
+    // Validate friend exists and is following
+    const friend = await db
+      .prepare('SELECT id FROM friends WHERE id = ? AND is_following = 1')
+      .bind(body.friendId)
+      .first<{ id: string }>();
+    if (!friend) {
+      return c.json({ success: false, error: 'Friend not found' }, 404);
+    }
+
+    const event = await trackConversion(db, {
+      conversionPointId: body.conversionPointId,
+      friendId: body.friendId,
+    });
+
+    return c.json({
+      success: true,
+      data: {
+        id: event.id,
+        conversionPointId: event.conversion_point_id,
+        friendId: event.friend_id,
+        createdAt: event.created_at,
+      },
+    }, 201);
+  } catch (err) {
+    console.error('POST /api/conversions/public-track error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
 export { conversions };
