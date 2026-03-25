@@ -9,7 +9,7 @@ workers_dev = true
 [[d1_databases]]
 binding = "DB"
 database_name = "line-crm"
-database_id = "YOUR_D1_DATABASE_ID"
+database_id = "1cc4af21-a2ff-4365-91fb-0ce7e088272c"
 
 [triggers]
 crons = ["*/5 * * * *"]

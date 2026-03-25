@@ -7,10 +7,10 @@
     "dev:worker": "pnpm --filter worker dev",
     "dev:web": "pnpm --filter web dev",
     "build": "pnpm -r build",
-    "deploy:worker": "pnpm --filter worker deploy",
+    "deploy:worker": "pnpm --filter worker run deploy",
     "deploy:web": "pnpm --filter web build",
-    "db:migrate": "wrangler d1 execute line-crm --file=packages/db/schema.sql",
-    "db:migrate:local": "wrangler d1 execute line-crm --file=packages/db/schema.sql --local"
+    "db:migrate": "wrangler d1 execute line-crm --file=packages/db/schema.sql -c apps/worker/wrangler.toml",
+    "db:migrate:local": "wrangler d1 execute line-crm --file=packages/db/schema.sql -c apps/worker/wrangler.toml --local"
   },
   "packageManager": "pnpm@9.15.4",
   "engines": {
