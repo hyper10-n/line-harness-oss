@@ -158,11 +158,11 @@ Phase 4: 分析 API (line-mp)
   A5 (ファネル API)
 ```
 
-## 対象外（不要と判断）
+## 実装完了
 
-- ~~A4（webhook/forward）~~ — Lステップ Webhook 転送は実装不要
-- ~~E1（ダッシュボード）~~ — 管理画面 UI は不要。API（A5）で集計データを取得可能
-
-## 備考
-
-- **D1/D2（決済フォーム）**: `magitaku` リポジトリの Stripe Webhook handler の現在の実装を確認してから着手
+全タスク実装済み。追加で以下も実装:
+- ファネルダッシュボード（`apps/web/src/app/funnel/page.tsx`）
+- クリエイティブ別内訳 API（`GET /api/analytics/funnel/:refCode/creatives`）
+- entry_routes 管理 UI（流入経路分析ページに追加・削除ボタン）
+- is_following の LIFF 同期（Webhook 不要で友だち状態を更新）
+- LP の UTM パラメータ引き継ぎ（`/trial/line` → `/auth/line`）
