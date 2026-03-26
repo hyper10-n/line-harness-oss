@@ -618,7 +618,7 @@ LP サーバーがフォーム送信を受け取った時点で、`fid` の実�
 
 // Step 1: fid の実在性を検証（LINE Harness の既存 API を利用）
 const verifyRes = await fetch(
-  `https://harness.magitaku.workers.dev/api/friends/${req.body.fid}`,
+  `https://mk.magical-pass.com/api/friends/${req.body.fid}`,
   { headers: { 'Authorization': `Bearer ${process.env.LINE_HARNESS_API_KEY}` } },
 );
 if (!verifyRes.ok) {
@@ -626,7 +626,7 @@ if (!verifyRes.ok) {
 }
 
 // Step 2: 検証済み fid で CV を記録
-await fetch('https://harness.magitaku.workers.dev/api/conversions/track', {
+await fetch('https://mk.magical-pass.com/api/conversions/track', {
   method: 'POST',
   headers: {
     'Content-Type': 'application/json',
@@ -881,7 +881,7 @@ conversion_points は頻繁に変わらないため、環境変数での管理�
 
 **IG リール広告（Meta広告マネージャー）:**
 ```
-https://harness.magitaku.workers.dev/auth/line
+https://mk.magical-pass.com/auth/line
   ?ref=ig_reel_ad_spring
   &utm_source=instagram
   &utm_medium=paid
@@ -892,12 +892,12 @@ https://harness.magitaku.workers.dev/auth/line
 
 **IG オーガニック（投稿ごとに ref を変える）:**
 ```
-https://harness.magitaku.workers.dev/auth/line?ref=ig_organic_spring_tips
+https://mk.magical-pass.com/auth/line?ref=ig_organic_spring_tips
 ```
 
 **LINE広告:**
 ```
-https://harness.magitaku.workers.dev/auth/line
+https://mk.magical-pass.com/auth/line
   ?ref=line_ad_spring_2026
   &utm_source=line
   &utm_medium=paid

@@ -106,16 +106,16 @@ pnpm deploy:worker
 
 # → 出力例:
 # Published line-crm-worker (x.xx sec)
-#   https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev
+#   https://mk.magical-pass.com
 # Current Deployment ID: xxxxxxxx
 ```
 
-**Worker の URL を控える**: `https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev`
-（以降のドキュメントでは `harness.magitaku.workers.dev` として記載）
+**Worker の URL を控える**: `https://mk.magical-pass.com`
+（以降のドキュメントでは `mk.magical-pass.com` として記載）
 
 動作確認:
 ```bash
-curl -s https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev/docs | head -5
+curl -s https://mk.magical-pass.com/docs | head -5
 ```
 
 ### 0.7 Cloudflare Pages プロジェクトの作成
@@ -141,7 +141,7 @@ cd apps/liff
 # .env を作成
 cat > .env << 'EOF'
 VITE_LIFF_ID=YOUR_LIFF_ID
-VITE_API_URL=https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev
+VITE_API_URL=https://mk.magical-pass.com
 VITE_BOT_BASIC_ID=YOUR_BOT_BASIC_ID
 EOF
 
@@ -177,7 +177,7 @@ Lステップの Webhook 転送機能（Phase 4.1）で LINE Harness に転送�
 **Lステップを使わず LINE Harness 単体の場合**:
 LINE Developers Console > Messaging API > Webhook URL:
 ```
-https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev/webhook
+https://mk.magical-pass.com/webhook
 ```
 
 ### 0.10 初期セットアップ確認チェックリスト
@@ -188,7 +188,7 @@ https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev/webhook
 | 2 | D1 データベース作成済み (APAC) | `wrangler d1 list` | Done (id: 1cc4af21-a2ff-4365-91fb-0ce7e088272c) |
 | 3 | wrangler.toml の database_id 設定済み | `grep database_id apps/worker/wrangler.toml` | Done |
 | 4 | スキーマ適用済み（42テーブル + _cf_KV = 43） | `npx wrangler d1 execute line-crm --command="SELECT COUNT(*) FROM sqlite_master WHERE type='table'" -c apps/worker/wrangler.toml --remote` | Done |
-| 5 | Worker デプロイ済み | `curl -s https://line-crm-worker.shu-takagi.workers.dev/docs \| head -1` | Done (https://line-crm-worker.shu-takagi.workers.dev) |
+| 5 | Worker デプロイ済み | `curl -s https://mk.magical-pass.com/docs \| head -1` | Done (https://mk.magical-pass.com) |
 | 6a | シークレット: LINE_CHANNEL_SECRET | `cd apps/worker && npx wrangler secret list` | Done |
 | 6b | シークレット: LINE_CHANNEL_ACCESS_TOKEN | | Done |
 | 6c | シークレット: LINE_LOGIN_CHANNEL_ID | | Done |
@@ -215,7 +215,7 @@ wrangler secret put ALLOWED_REDIRECT_HOSTS
 
 # 決済フォーム側（Cloud Run: magitaku/apps/order の環境変数に設定）
 # LINE_HARNESS_API_KEY=<Phase 0.5 で設定した API_KEY と同じ値>
-# LINE_HARNESS_API_URL=https://line-crm-worker.YOUR_SUBDOMAIN.workers.dev
+# LINE_HARNESS_API_URL=https://mk.magical-pass.com
 # TRIAL_SIGNUP_POINT_ID=<後のステップで取得>
 # CONTRACT_POINT_ID=<後のステップで取得>
 ```
@@ -276,15 +276,15 @@ pnpm deploy:worker
 
 ```bash
 # ヘルスチェック
-curl -s https://harness.magitaku.workers.dev/docs | head -5
+curl -s https://mk.magical-pass.com/docs | head -5
 # → OpenAPI ドキュメントが返ること
 
 # 新規 API の存在確認
 curl -s -H "Authorization: Bearer $API_KEY" \
-  https://harness.magitaku.workers.dev/api/entry-routes
+  https://mk.magical-pass.com/api/entry-routes
 # → 200 OK（空配列でも可）
 
-curl -s -X POST https://harness.magitaku.workers.dev/api/conversions/public-track \
+curl -s -X POST https://mk.magical-pass.com/api/conversions/public-track \
   -H "Content-Type: application/json" -d '{}'
 # → 400（バリデーションエラー = endpoint が存在する）
 ```
@@ -330,7 +330,7 @@ pnpm --filter web build
 
 新しいキャンペーンの追加方法:
 ```bash
-API=https://line-crm-worker.shu-takagi.workers.dev
+API=https://mk.magical-pass.com
 API_KEY=fdc7b2266b6039815de0ec10e0380fafa54579f5aed9b551fab4f4b787efc248
 
 curl -s -X POST "$API/api/entry-routes" \
@@ -359,19 +359,19 @@ curl -s -X POST "$API/api/entry-routes" \
 **Meta 広告マネージャー（IG リール広告）:**
 
 ```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=ig_reel_ad_spring&utm_source=instagram&utm_medium=paid&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&fbclid={{fbclid}}
+https://mk.magical-pass.com/auth/line?ref=ig_reel_ad_spring&utm_source=instagram&utm_medium=paid&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&fbclid={{fbclid}}
 ```
 
 **LINE 広告（トラフィック広告）:**
 
 ```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=line_ad_spring_2026&utm_source=line&utm_medium=paid&utm_campaign=spring_2026
+https://mk.magical-pass.com/auth/line?ref=line_ad_spring_2026&utm_source=line&utm_medium=paid&utm_campaign=spring_2026
 ```
 
 **IG プロフィールリンク（`link.magical-pass.com/line` のリダイレクト先を変更）:**
 
 ```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=ig_profile
+https://mk.magical-pass.com/auth/line?ref=ig_profile
 ```
 
 ### 4.3 LP デプロイ（service-page-magitaku）— **未実施**
@@ -389,7 +389,7 @@ https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=ig_profile
 
 | 変数名 | 値 |
 |--------|-----|
-| `LINE_HARNESS_API_URL` | `https://line-crm-worker.shu-takagi.workers.dev` |
+| `LINE_HARNESS_API_URL` | `https://mk.magical-pass.com` |
 | `LINE_HARNESS_API_KEY` | `fdc7b2266b6039815de0ec10e0380fafa54579f5aed9b551fab4f4b787efc248` |
 | `TRIAL_SIGNUP_POINT_ID` | `f41269a3-7a37-4f20-b490-d4a512b1c102` |
 | `CONTRACT_POINT_ID` | `5e5f7969-d727-4525-9cc6-280cfa3281da` |
@@ -410,7 +410,7 @@ ALTER TABLE paid_trial_application ADD COLUMN fid TEXT;
 
 | # | 操作 | 確認 |
 |---|------|------|
-| 1 | スマホで `https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=ig_reel_ad_spring&utm_source=instagram&fbclid=test123` にアクセス | LINE アプリが起動し LIFF が表示される |
+| 1 | スマホで `https://mk.magical-pass.com/auth/line?ref=ig_reel_ad_spring&utm_source=instagram&fbclid=test123` にアクセス | LINE アプリが起動し LIFF が表示される |
 | 2 | 友だち追加を完了 | 完了画面が表示される |
 | 3 | DB 確認 | `ref_tracking` に記録あり、`friends.ref_code` = `ig_reel_ad_spring`、`friends.metadata` に `fbclid`/`utm_source` が保存 |
 
@@ -427,7 +427,7 @@ npx wrangler d1 execute line-crm -c apps/worker/wrangler.toml --remote \
 
 | # | 操作 | 確認 |
 |---|------|------|
-| 1 | PC ブラウザで `https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=test_desktop&utm_source=google&gclid=xyz&utm_content=banner1` にアクセス | LINE Login 画面が表示 |
+| 1 | PC ブラウザで `https://mk.magical-pass.com/auth/line?ref=test_desktop&utm_source=google&gclid=xyz&utm_content=banner1` にアクセス | LINE Login 画面が表示 |
 | 2 | ログイン完了 | コールバック処理後に完了ページ表示 |
 | 3 | DB 確認 | `friends.metadata` に `gclid`/`utm_source`/`utm_content` が保存 |
 
@@ -458,7 +458,7 @@ npx wrangler d1 execute line-crm -c apps/worker/wrangler.toml --remote \
 
 ```bash
 curl -s -H "Authorization: Bearer fdc7b2266b6039815de0ec10e0380fafa54579f5aed9b551fab4f4b787efc248" \
-  "https://line-crm-worker.shu-takagi.workers.dev/api/analytics/funnel?from=2026-03-01&to=2026-03-31" | python3 -m json.tool
+  "https://mk.magical-pass.com/api/analytics/funnel?from=2026-03-01&to=2026-03-31" | python3 -m json.tool
 ```
 
 検証テスト分のデータが正しく集計されていることを確認。

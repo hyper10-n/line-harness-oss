@@ -69,7 +69,7 @@
 
 | サービス | ホスティング | リポジトリ | ドメイン | 役割 |
 |----------|-------------|-----------|---------|------|
-| **LINE Harness Worker** | Cloudflare Workers | `line-mp` | `line-crm-worker.{subdomain}.workers.dev` | API / Webhook / LIFF OAuth / トラッキング |
+| **LINE Harness Worker** | Cloudflare Workers | `line-mp` | `mk.magical-pass.com` | API / Webhook / LIFF OAuth / トラッキング |
 | **LINE Harness DB** | Cloudflare D1 | `line-mp` | — | 全データ永続化（42テーブル） |
 | **管理画面** | Cloudflare Pages | `line-mp` (apps/web) | 未定 | CRM 管理 UI / ファネルダッシュボード |
 | **LIFF** | Cloudflare Pages | `line-mp` (apps/liff) | 未定 | LINE アプリ内ミニページ（友だち追加 / LP ブリッジ） |

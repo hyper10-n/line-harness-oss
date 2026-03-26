@@ -53,7 +53,7 @@ https://www.magitaku.com/trial/line?utm_source=instagram&utm_medium=paid&utm_cam
 
 **LINE 広告** — 直行:
 ```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=キャンペーン名&utm_content=クリエイティブID
+https://mk.magical-pass.com/auth/line?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=キャンペーン名&utm_content=クリエイティブID
 ```
 
 ---
@@ -88,7 +88,7 @@ https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=line_ad&utm_source=
 
 | 項目 | 値 |
 |------|-----|
-| Worker URL | `https://line-crm-worker.shu-takagi.workers.dev` |
+| Worker URL | `https://mk.magical-pass.com` |
 | LIFF URL | `https://liff.line.me/2009591295-rjyKeZFV` |
 | LIFF Pages | `https://line-harness-liff-66d.pages.dev` |
 | 管理画面 | `https://line-harness-admin-f1k.pages.dev` |

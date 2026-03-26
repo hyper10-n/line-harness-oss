@@ -3,6 +3,10 @@ main = "src/index.ts"
 compatibility_date = "2024-12-01"
 workers_dev = true
 
+routes = [
+  { pattern = "mk.magical-pass.com/*", zone_name = "magical-pass.com" }
+]
+
 # API_KEY is set via `wrangler secret put API_KEY`
 # Do NOT hardcode secrets here
 

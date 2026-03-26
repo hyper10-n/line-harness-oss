@@ -49,7 +49,7 @@ https://www.magitaku.com/trial/line?utm_source=instagram&utm_medium=paid&utm_cam
 
 **広告の遷移先 URL**:
 ```
-https://line-crm-worker.shu-takagi.workers.dev/auth/line?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=キャンペーン名&utm_content=クリエイティブID
+https://mk.magical-pass.com/auth/line?ref=line_ad&utm_source=line&utm_medium=paid&utm_campaign=キャンペーン名&utm_content=クリエイティブID
 ```
 
 **LINE 広告マネージャーでの設定**:

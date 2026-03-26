@@ -6,7 +6,7 @@ const GTM_ID = "GTM-KCPRDDKM";
 // GTM コンテナの読み込み → Pixel タグの発火 → ビーコン送信の猶予
 const REDIRECT_DELAY_MS = 1500;
 
-const LINE_HARNESS_URL = "https://line-crm-worker.shu-takagi.workers.dev";
+const LINE_HARNESS_URL = "https://mk.magical-pass.com";
 
 const ROUTES = {
   line: {
