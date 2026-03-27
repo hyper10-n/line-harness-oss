@@ -591,6 +591,7 @@ liffRoutes.get('/api/analytics/ref-summary', async (c) => {
         totalFriends,
         friendsWithRef,
         friendsWithoutRef: totalFriends - friendsWithRef,
+        friendsWithoutRefLabel: 'LINE広告（CPF）',
       },
     });
   } catch (err) {
@@ -685,6 +686,11 @@ liffRoutes.get('/api/analytics/funnel', async (c) => {
       : '';
     const dateBindings = fromJst && toJst ? [fromJst, toJst] : [];
 
+    // Date filter for ref_code NULL cohort (uses friends.created_at directly)
+    const nullDateFilter = fromJst && toJst
+      ? 'AND f.created_at >= ? AND f.created_at < ?'
+      : '';
+
     const sql = `
       WITH first_touch AS (
         SELECT rt.friend_id, MIN(rt.created_at) AS first_tracked_at
@@ -696,6 +702,13 @@ liffRoutes.get('/api/analytics/funnel', async (c) => {
         FROM friends f
         INNER JOIN first_touch ft ON ft.friend_id = f.id
         WHERE 1=1 ${dateFilter}
+      ),
+      -- ref_code NULL = LINE広告（CPF）経由と推定される友だち
+      null_ref_cohort AS (
+        SELECT f.id AS friend_id, f.is_following
+        FROM friends f
+        WHERE (f.ref_code IS NULL OR f.ref_code = '')
+        ${nullDateFilter}
       )
       SELECT
         er.ref_code,
@@ -710,12 +723,27 @@ liffRoutes.get('/api/analytics/funnel', async (c) => {
       LEFT JOIN conversion_points cp ON ce.conversion_point_id = cp.id
       WHERE er.is_active = 1 OR er.ref_code IN (SELECT DISTINCT ref_code FROM friends WHERE ref_code IS NOT NULL)
       GROUP BY er.ref_code, er.name
+
+      UNION ALL
+
+      SELECT
+        NULL as ref_code,
+        'LINE広告（CPF）' as name,
+        COUNT(DISTINCT CASE WHEN nc.is_following = 1 THEN nc.friend_id END) as friend_adds,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'lp_visit' THEN ce.friend_id END) as lp_visits,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'trial_signup' THEN ce.friend_id END) as trial_signups,
+        COUNT(DISTINCT CASE WHEN cp.event_type = 'contract' THEN ce.friend_id END) as contracts
+      FROM null_ref_cohort nc
+      LEFT JOIN conversion_events ce ON ce.friend_id = nc.friend_id
+      LEFT JOIN conversion_points cp ON ce.conversion_point_id = cp.id
     `;
 
     const stmt = db.prepare(sql);
-    const bound = dateBindings.length > 0 ? stmt.bind(...dateBindings) : stmt;
+    // dateBindings are used twice: once for cohort CTE, once for null_ref_cohort CTE
+    const allBindings = dateBindings.length > 0 ? [...dateBindings, ...dateBindings] : [];
+    const bound = allBindings.length > 0 ? stmt.bind(...allBindings) : stmt;
     const rows = await bound.all<{
-      ref_code: string;
+      ref_code: string | null;
       name: string;
       friend_adds: number;
       lp_visits: number;

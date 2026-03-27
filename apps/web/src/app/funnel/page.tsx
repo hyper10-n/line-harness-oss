@@ -5,7 +5,7 @@ import Header from '@/components/layout/header'
 import { fetchApi } from '@/lib/api'
 
 interface FunnelEntry {
-  refCode: string
+  refCode: string | null
   name: string
   friendAdds: number
   lpVisits: number
@@ -84,7 +84,10 @@ export default function FunnelPage() {
 
   useEffect(() => { load() }, [load])
 
-  const handleRowClick = async (refCode: string) => {
+  const handleRowClick = async (refCode: string | null) => {
+    // ref_code NULL（LINE広告/CPF）行はクリエイティブ展開不可
+    if (!refCode) return
+
     if (expandedRef === refCode) {
       setExpandedRef(null)
       setCreatives([])
@@ -216,19 +219,27 @@ export default function FunnelPage() {
                 </thead>
                 <tbody className="divide-y divide-gray-200">
                   {data.funnel.map((entry) => {
+                    const rowKey = entry.refCode ?? '__line_ad_cpf__'
                     const isExpanded = expandedRef === entry.refCode
+                    const isNullRef = !entry.refCode
                     return (
-                      <Fragment key={entry.refCode}>
+                      <Fragment key={rowKey}>
                         <tr
-                          className="hover:bg-gray-50 cursor-pointer"
+                          className={`hover:bg-gray-50 ${isNullRef ? '' : 'cursor-pointer'}`}
                           onClick={() => handleRowClick(entry.refCode)}
                         >
                           <td className="px-4 py-3">
                             <div className="flex items-center gap-2">
-                              <span className={`text-xs text-gray-400 transition-transform ${isExpanded ? 'rotate-90' : ''}`}>▶</span>
+                              {isNullRef ? (
+                                <span className="text-xs text-gray-300">—</span>
+                              ) : (
+                                <span className={`text-xs text-gray-400 transition-transform ${isExpanded ? 'rotate-90' : ''}`}>▶</span>
+                              )}
                               <div>
                                 <div className="text-sm font-medium text-gray-900">{entry.name}</div>
-                                <div className="text-xs text-gray-400 font-mono">{entry.refCode}</div>
+                                {entry.refCode && (
+                                  <div className="text-xs text-gray-400 font-mono">{entry.refCode}</div>
+                                )}
                               </div>
                             </div>
                           </td>
