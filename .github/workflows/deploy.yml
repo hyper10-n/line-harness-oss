@@ -90,6 +90,17 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # 新コードの公開前にsecretsを揃える（旧secretのまま新コードが動く窓を作らない）。
+      # 初回デプロイのみWorker未作成で失敗しうるためwarningに留め、デプロイ後の同期で確定させる
+      - name: Sync worker secrets (pre-deploy)
+        working-directory: apps/webhook-relay
+        continue-on-error: true
+        env:
+          LINE_CHANNEL_SECRET: ${{ secrets.LINE_CHANNEL_SECRET }}
+          LSTEP_WEBHOOK_URL: ${{ secrets.LSTEP_WEBHOOK_URL }}
+          LINE_HARNESS_WEBHOOK_URL: ${{ secrets.LINE_HARNESS_WEBHOOK_URL }}
+          MAGITAKU_WEBHOOK_URL: ${{ secrets.MAGITAKU_WEBHOOK_URL }}
+        run: ./sync-secrets.sh
       - run: npx wrangler deploy
         working-directory: apps/webhook-relay
       # GitHub SecretsをSSOTとしてデプロイごとに同期する（手動のwrangler secret put忘れを防ぐ）。
@@ -101,13 +112,4 @@ jobs:
           LSTEP_WEBHOOK_URL: ${{ secrets.LSTEP_WEBHOOK_URL }}
           LINE_HARNESS_WEBHOOK_URL: ${{ secrets.LINE_HARNESS_WEBHOOK_URL }}
           MAGITAKU_WEBHOOK_URL: ${{ secrets.MAGITAKU_WEBHOOK_URL }}
-        run: |
-          for name in LINE_CHANNEL_SECRET LSTEP_WEBHOOK_URL LINE_HARNESS_WEBHOOK_URL MAGITAKU_WEBHOOK_URL; do
-            if [ -z "${!name}" ]; then
-              echo "::warning::$name is not set in GitHub Secrets — skipped (worker keeps its current value)"
-            fi
-          done
-          jq -n 'env | {LINE_CHANNEL_SECRET, LSTEP_WEBHOOK_URL, LINE_HARNESS_WEBHOOK_URL, MAGITAKU_WEBHOOK_URL} | with_entries(select(.value != null and .value != ""))' > "$RUNNER_TEMP/relay-secrets.json"
-          if [ "$(jq length "$RUNNER_TEMP/relay-secrets.json")" -gt 0 ]; then
-            npx wrangler secret bulk "$RUNNER_TEMP/relay-secrets.json"
-          fi
+        run: ./sync-secrets.sh
