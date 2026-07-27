@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { api } from '@/lib/api'
+import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import CcPromptButton from '@/components/cc-prompt-button'
 
@@ -21,6 +22,9 @@ interface Automation {
   actions: AutomationAction[]
   isActive: boolean
   priority: number
+  // null = global automation (fires for every account); UUID = bound to that
+  // account. Surfaced so the badge + toggle/delete guards can distinguish.
+  lineAccountId: string | null
   createdAt: string
   updatedAt: string
 }
@@ -90,6 +94,7 @@ const ccPrompts = [
 ]
 
 export default function AutomationsPage() {
+  const { selectedAccountId, loading: accountLoading } = useAccount()
   const [automations, setAutomations] = useState<Automation[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -102,7 +107,7 @@ export default function AutomationsPage() {
     setLoading(true)
     setError('')
     try {
-      const res = await api.automations.list()
+      const res = await api.automations.list({ accountId: selectedAccountId || undefined })
       if (res.success) {
         setAutomations(res.data)
       } else {
@@ -113,11 +118,40 @@ export default function AutomationsPage() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [selectedAccountId])
 
   useEffect(() => {
-    loadAutomations()
-  }, [loadAutomations])
+    if (accountLoading) return
+
+    let cancelled = false
+
+    const fetchData = async () => {
+      setLoading(true)
+      setError('')
+      try {
+        const res = await api.automations.list({ accountId: selectedAccountId || undefined })
+        if (cancelled) return
+        if (res.success) {
+          setAutomations(res.data)
+        } else {
+          setError(res.error)
+        }
+      } catch {
+        if (cancelled) return
+        setError('オートメーションの読み込みに失敗しました。もう一度お試しください。')
+      } finally {
+        if (!cancelled) {
+          setLoading(false)
+        }
+      }
+    }
+
+    fetchData()
+
+    return () => {
+      cancelled = true
+    }
+  }, [selectedAccountId, accountLoading])
 
   const handleCreate = async () => {
     if (!form.name.trim()) {
@@ -166,6 +200,15 @@ export default function AutomationsPage() {
   }
 
   const handleToggleActive = async (id: string, current: boolean) => {
+    // Globals fire for every account; flipping one from an account-scoped view
+    // would silently affect all accounts, so warn first.
+    const target = automations.find((a) => a.id === id)
+    if (target?.lineAccountId === null) {
+      const ok = confirm(
+        `「${target.name}」は全アカウント共通のオートメーションです。${current ? '無効化' : '有効化'}するとすべてのアカウントに影響します。続行しますか?`,
+      )
+      if (!ok) return
+    }
     try {
       await api.automations.update(id, { isActive: !current })
       loadAutomations()
@@ -175,7 +218,11 @@ export default function AutomationsPage() {
   }
 
   const handleDelete = async (id: string) => {
-    if (!confirm('このオートメーションを削除してもよいですか？')) return
+    const target = automations.find((a) => a.id === id)
+    const message = target?.lineAccountId === null
+      ? `「${target.name}」は全アカウント共通のオートメーションです。削除するとすべてのアカウントから消えます。本当に削除しますか?`
+      : 'このオートメーションを削除してもよいですか？'
+    if (!confirm(message)) return
     try {
       await api.automations.delete(id)
       loadAutomations()
@@ -353,13 +400,35 @@ export default function AutomationsPage() {
                 }`}>
                   {automation.isActive ? '有効' : '無効'}
                 </span>
+                {/* lineAccountId === null = global; label it so the account-scoped
+                   list cannot disguise an all-accounts rule as account-local. */}
+                {automation.lineAccountId === null && (
+                  <span
+                    className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                    title="全アカウントに適用されるオートメーションです"
+                  >
+                    全アカウント共通
+                  </span>
+                )}
               </div>
 
               {/* Meta info */}
-              <div className="flex items-center gap-4 text-xs text-gray-400 mb-3">
-                <span>アクション: {automation.actions.length}件</span>
-                <span>優先度: {automation.priority}</span>
-              </div>
+              {(() => {
+                const sendMsgWithTpl = automation.actions.filter(
+                  (a) => a.type === 'send_message' && (a.params as { template_id?: string }).template_id,
+                ).length
+                return (
+                  <div className="flex items-center gap-4 text-xs text-gray-400 mb-3">
+                    <span>アクション: {automation.actions.length}件</span>
+                    {sendMsgWithTpl > 0 && (
+                      <a href="/templates" className="text-blue-600 hover:underline" title="template_id 参照を含む send_message action あり">
+                        🔗 template×{sendMsgWithTpl}
+                      </a>
+                    )}
+                    <span>優先度: {automation.priority}</span>
+                  </div>
+                )
+              })()}
 
               {/* Actions */}
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">

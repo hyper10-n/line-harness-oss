@@ -1,10 +1,13 @@
 'use client'
 
 import { useState, useEffect, useCallback } from 'react'
+import { useSearchParams, useRouter } from 'next/navigation'
 import type { Tag } from '@line-crm/shared'
-import { api, type ApiBroadcast } from '@/lib/api'
+import { api, type ApiBroadcast, type BroadcastInsight } from '@/lib/api'
+import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import BroadcastForm from '@/components/broadcasts/broadcast-form'
+import BroadcastDetail from '@/components/broadcasts/broadcast-detail'
 import CcPromptButton from '@/components/cc-prompt-button'
 
 const ccPrompts = [
@@ -48,19 +51,59 @@ function formatDatetime(iso: string | null): string {
 }
 
 export default function BroadcastsPage() {
+  const searchParams = useSearchParams()
+  const detailId = searchParams.get('id')
+
+  // If ?id=xxx is present, show detail view
+  if (detailId) {
+    return <BroadcastDetail broadcastId={detailId} />
+  }
+
+  return <BroadcastList />
+}
+
+type BroadcastTab = 'single' | 'dedup' | 'all'
+
+function BroadcastList() {
+  const { selectedAccountId } = useAccount()
   const [broadcasts, setBroadcasts] = useState<ApiBroadcast[]>([])
   const [tags, setTags] = useState<Tag[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showCreate, setShowCreate] = useState(false)
-  const [sendingId, setSendingId] = useState<string | null>(null)
+  const [insights, setInsights] = useState<Record<string, BroadcastInsight>>({})
+  const [fetchingInsight, setFetchingInsight] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState<BroadcastTab>('all')
+
+  const loadInsight = async (id: string) => {
+    try {
+      const res = await api.broadcasts.getInsight(id)
+      if (res.success && res.data) {
+        setInsights(prev => ({ ...prev, [id]: res.data! }))
+      }
+    } catch { /* ignore */ }
+  }
+
+  const handleFetchInsight = async (id: string) => {
+    setFetchingInsight(id)
+    try {
+      const res = await api.broadcasts.fetchInsight(id)
+      if (res.success && res.data) {
+        setInsights(prev => ({ ...prev, [id]: res.data }))
+      }
+    } catch {
+      setError('インサイトの取得に失敗しました')
+    } finally {
+      setFetchingInsight(null)
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
       const [broadcastsRes, tagsRes] = await Promise.all([
-        api.broadcasts.list(),
+        api.broadcasts.list({ accountId: selectedAccountId || undefined }),
         api.tags.list(),
       ])
       if (broadcastsRes.success) setBroadcasts(broadcastsRes.data)
@@ -71,22 +114,14 @@ export default function BroadcastsPage() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [selectedAccountId])
 
   useEffect(() => { load() }, [load])
 
-  const handleSend = async (id: string) => {
-    if (!confirm('この配信を今すぐ送信してもよいですか？')) return
-    setSendingId(id)
-    try {
-      await api.broadcasts.send(id)
-      load()
-    } catch {
-      setError('送信に失敗しました')
-    } finally {
-      setSendingId(null)
-    }
-  }
+  // 送信済みbroadcastのinsightを読み込み
+  useEffect(() => {
+    broadcasts.filter(b => b.status === 'sent').forEach(b => loadInsight(b.id))
+  }, [broadcasts])
 
   const handleDelete = async (id: string) => {
     if (!confirm('この配信を削除してもよいですか？')) return
@@ -102,6 +137,16 @@ export default function BroadcastsPage() {
     if (!tagId) return null
     return tags.find((t) => t.id === tagId)?.name ?? null
   }
+
+  // タブで分類: 単アカ配信 (multi-account-dedup 以外) と 複アカ重複除外配信 を分ける。
+  // 全件タブは未フィルタ。サイドバー account context のフィルタは API 側で済んでる。
+  const dedupCount = broadcasts.filter((b) => b.targetType === 'multi-account-dedup').length
+  const singleCount = broadcasts.length - dedupCount
+  const visibleBroadcasts = broadcasts.filter((b) => {
+    if (activeTab === 'all') return true
+    if (activeTab === 'dedup') return b.targetType === 'multi-account-dedup'
+    return b.targetType !== 'multi-account-dedup'
+  })
 
   return (
     <div>
@@ -134,6 +179,33 @@ export default function BroadcastsPage() {
         />
       )}
 
+      {/* Tabs */}
+      {!loading && broadcasts.length > 0 && (
+        <div className="mb-4 flex gap-1 border-b border-gray-200">
+          {([
+            { id: 'all', label: '全部', count: broadcasts.length },
+            { id: 'single', label: '単アカ配信', count: singleCount },
+            { id: 'dedup', label: '複アカ重複除外', count: dedupCount },
+          ] as const).map((tab) => (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+                activeTab === tab.id
+                  ? 'border-green-500 text-gray-900'
+                  : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
+              style={activeTab === tab.id ? { borderColor: '#06C755' } : undefined}
+            >
+              {tab.label}
+              <span className="ml-1.5 inline-flex items-center justify-center px-1.5 py-0 rounded-full bg-gray-100 text-xs text-gray-600 min-w-[20px]">
+                {tab.count}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Loading */}
       {loading ? (
         <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
@@ -151,6 +223,12 @@ export default function BroadcastsPage() {
       ) : broadcasts.length === 0 && !showCreate ? (
         <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-12 text-center">
           <p className="text-gray-500">配信がありません。「新規配信」から作成してください。</p>
+        </div>
+      ) : visibleBroadcasts.length === 0 ? (
+        <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-12 text-center">
+          <p className="text-gray-500">
+            {activeTab === 'dedup' ? '複数アカ重複除外配信はまだありません。' : 'このタブに該当する配信はありません。'}
+          </p>
         </div>
       ) : (
         <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
@@ -180,17 +258,26 @@ export default function BroadcastsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {broadcasts.map((broadcast) => {
+              {visibleBroadcasts.map((broadcast) => {
                 const statusInfo = statusConfig[broadcast.status]
                 const tagName = getTagName(broadcast.targetTagId)
-                const isSending = sendingId === broadcast.id
+                const isDedup = broadcast.targetType === 'multi-account-dedup'
 
                 return (
                   <tr key={broadcast.id} className="hover:bg-gray-50 transition-colors">
                     {/* Title */}
                     <td className="px-4 py-3">
                       <div>
-                        <p className="text-sm font-medium text-gray-900">{broadcast.title}</p>
+                        <div className="flex items-center gap-2">
+                          <a href={`/broadcasts?id=${broadcast.id}`} className="text-sm font-medium text-blue-600 hover:text-blue-800 hover:underline">
+                            {broadcast.title}
+                          </a>
+                          {isDedup && (
+                            <span className="inline-flex items-center px-1.5 py-0 rounded text-[10px] font-medium bg-purple-100 text-purple-700">
+                              複アカ
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-gray-400 mt-0.5">
                           {broadcast.messageType === 'text' ? 'テキスト' : broadcast.messageType === 'image' ? '画像' : 'Flex'}
                         </p>
@@ -206,7 +293,9 @@ export default function BroadcastsPage() {
 
                     {/* Target */}
                     <td className="px-4 py-3 text-sm text-gray-600">
-                      {broadcast.targetType === 'all' ? (
+                      {isDedup ? (
+                        <span className="text-purple-700">重複除外{tagName ? `: ${tagName}` : ''}</span>
+                      ) : broadcast.targetType === 'all' ? (
                         '全員'
                       ) : tagName ? (
                         <span>タグ: {tagName}</span>
@@ -225,12 +314,43 @@ export default function BroadcastsPage() {
                       {formatDatetime(broadcast.sentAt)}
                     </td>
 
-                    {/* Stats */}
+                    {/* Stats & Insight */}
                     <td className="px-4 py-3 text-sm text-gray-500">
                       {broadcast.status === 'sent' ? (
-                        <span>
-                          {broadcast.successCount.toLocaleString('ja-JP')} / {broadcast.totalCount.toLocaleString('ja-JP')} 件
-                        </span>
+                        <div>
+                          {broadcast.totalCount > 0 && (
+                            <p>{broadcast.successCount.toLocaleString('ja-JP')} / {broadcast.totalCount.toLocaleString('ja-JP')} 件</p>
+                          )}
+                          {insights[broadcast.id] ? (
+                            <div className="mt-1 space-y-0.5">
+                              {insights[broadcast.id].delivered != null && (
+                                <p className="text-xs">配信: <span className="font-medium text-gray-700">{insights[broadcast.id].delivered!.toLocaleString('ja-JP')}</span></p>
+                              )}
+                              {insights[broadcast.id].uniqueImpression != null && (
+                                <p className="text-xs">開封: <span className="font-medium text-blue-600">{insights[broadcast.id].uniqueImpression!.toLocaleString('ja-JP')}</span>
+                                  {insights[broadcast.id].openRate != null && (
+                                    <span className="text-gray-400"> ({(insights[broadcast.id].openRate! * 100).toFixed(1)}%)</span>
+                                  )}
+                                </p>
+                              )}
+                              {insights[broadcast.id].uniqueClick != null && (
+                                <p className="text-xs">クリック: <span className="font-medium text-green-600">{insights[broadcast.id].uniqueClick!.toLocaleString('ja-JP')}</span>
+                                  {insights[broadcast.id].clickRate != null && (
+                                    <span className="text-gray-400"> ({(insights[broadcast.id].clickRate! * 100).toFixed(1)}%)</span>
+                                  )}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => handleFetchInsight(broadcast.id)}
+                              disabled={fetchingInsight === broadcast.id}
+                              className="mt-1 text-xs text-blue-500 hover:text-blue-700 disabled:opacity-50"
+                            >
+                              {fetchingInsight === broadcast.id ? '取得中...' : 'インサイトを取得'}
+                            </button>
+                          )}
+                        </div>
                       ) : (
                         '-'
                       )}
@@ -239,16 +359,6 @@ export default function BroadcastsPage() {
                     {/* Actions */}
                     <td className="px-4 py-3 text-right">
                       <div className="flex items-center justify-end gap-2">
-                        {broadcast.status === 'draft' && (
-                          <button
-                            onClick={() => handleSend(broadcast.id)}
-                            disabled={isSending}
-                            className="px-3 py-1 min-h-[44px] text-xs font-medium text-white rounded-md disabled:opacity-50 transition-opacity"
-                            style={{ backgroundColor: '#06C755' }}
-                          >
-                            {isSending ? '送信中...' : '今すぐ送信'}
-                          </button>
-                        )}
                         {(broadcast.status === 'draft' || broadcast.status === 'scheduled') && (
                           <button
                             onClick={() => handleDelete(broadcast.id)}

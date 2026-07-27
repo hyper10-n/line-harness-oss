@@ -1,39 +1,59 @@
 import { Hono } from 'hono';
 import {
   getEntryRoutes,
+  getEntryRouteById,
   createEntryRoute,
   updateEntryRoute,
   deleteEntryRoute,
+  getEntryRouteFunnel,
 } from '@line-crm/db';
+import type { EntryRoute } from '@line-crm/db';
 import type { Env } from '../index.js';
 
 const entryRoutes = new Hono<Env>();
 
-// GET /api/entry-routes
+function serialize(row: EntryRoute) {
+  return {
+    id: row.id,
+    refCode: row.ref_code,
+    name: row.name,
+    tagId: row.tag_id,
+    scenarioId: row.scenario_id,
+    redirectUrl: row.redirect_url,
+    poolId: row.pool_id,
+    introTemplateId: row.intro_template_id,
+    runAccountFriendAddScenarios: row.run_account_friend_add_scenarios === 1,
+    isActive: row.is_active === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+// GET /api/entry-routes — list all
 entryRoutes.get('/api/entry-routes', async (c) => {
   try {
-    const items = await getEntryRoutes(c.env.DB);
-    return c.json({
-      success: true,
-      data: items.map((r) => ({
-        id: r.id,
-        refCode: r.ref_code,
-        name: r.name,
-        tagId: r.tag_id,
-        scenarioId: r.scenario_id,
-        redirectUrl: r.redirect_url,
-        isActive: Boolean(r.is_active),
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-      })),
-    });
+    const rows = await getEntryRoutes(c.env.DB);
+    return c.json({ success: true, data: rows.map(serialize) });
   } catch (err) {
     console.error('GET /api/entry-routes error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
 
-// POST /api/entry-routes
+// GET /api/entry-routes/:id — single
+entryRoutes.get('/api/entry-routes/:id', async (c) => {
+  try {
+    const id = c.req.param('id');
+    const row = await getEntryRouteById(c.env.DB, id);
+    if (!row) return c.json({ success: false, error: 'Not found' }, 404);
+    return c.json({ success: true, data: serialize(row) });
+  } catch (err) {
+    console.error('GET /api/entry-routes/:id error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/entry-routes — create
 entryRoutes.post('/api/entry-routes', async (c) => {
   try {
     const body = await c.req.json<{
@@ -42,68 +62,44 @@ entryRoutes.post('/api/entry-routes', async (c) => {
       tagId?: string | null;
       scenarioId?: string | null;
       redirectUrl?: string | null;
+      poolId?: string | null;
+      introTemplateId?: string | null;
+      runAccountFriendAddScenarios?: boolean;
       isActive?: boolean;
     }>();
-
     if (!body.refCode || !body.name) {
       return c.json({ success: false, error: 'refCode and name are required' }, 400);
     }
-
-    const route = await createEntryRoute(c.env.DB, body);
-    return c.json({
-      success: true,
-      data: {
-        id: route.id,
-        refCode: route.ref_code,
-        name: route.name,
-        tagId: route.tag_id,
-        scenarioId: route.scenario_id,
-        redirectUrl: route.redirect_url,
-        isActive: Boolean(route.is_active),
-        createdAt: route.created_at,
-        updatedAt: route.updated_at,
-      },
-    }, 201);
+    const row = await createEntryRoute(c.env.DB, body);
+    return c.json({ success: true, data: serialize(row) }, 201);
   } catch (err) {
     console.error('POST /api/entry-routes error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
 
-// PUT /api/entry-routes/:id
-entryRoutes.put('/api/entry-routes/:id', async (c) => {
+// PATCH /api/entry-routes/:id — update
+entryRoutes.patch('/api/entry-routes/:id', async (c) => {
   try {
     const id = c.req.param('id');
-    const body = await c.req.json<{
-      refCode?: string;
-      name?: string;
-      tagId?: string | null;
-      scenarioId?: string | null;
-      redirectUrl?: string | null;
-      isActive?: boolean;
-    }>();
-
-    const route = await updateEntryRoute(c.env.DB, id, body);
-    if (!route) {
-      return c.json({ success: false, error: 'Entry route not found' }, 404);
-    }
-
-    return c.json({
-      success: true,
-      data: {
-        id: route.id,
-        refCode: route.ref_code,
-        name: route.name,
-        tagId: route.tag_id,
-        scenarioId: route.scenario_id,
-        redirectUrl: route.redirect_url,
-        isActive: Boolean(route.is_active),
-        createdAt: route.created_at,
-        updatedAt: route.updated_at,
-      },
-    });
+    const body = await c.req.json<
+      Partial<{
+        refCode: string;
+        name: string;
+        tagId: string | null;
+        scenarioId: string | null;
+        redirectUrl: string | null;
+        poolId: string | null;
+        introTemplateId: string | null;
+        runAccountFriendAddScenarios: boolean;
+        isActive: boolean;
+      }>
+    >();
+    const row = await updateEntryRoute(c.env.DB, id, body);
+    if (!row) return c.json({ success: false, error: 'Not found' }, 404);
+    return c.json({ success: true, data: serialize(row) });
   } catch (err) {
-    console.error('PUT /api/entry-routes/:id error:', err);
+    console.error('PATCH /api/entry-routes/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
@@ -111,10 +107,25 @@ entryRoutes.put('/api/entry-routes/:id', async (c) => {
 // DELETE /api/entry-routes/:id
 entryRoutes.delete('/api/entry-routes/:id', async (c) => {
   try {
-    await deleteEntryRoute(c.env.DB, c.req.param('id'));
-    return c.json({ success: true, data: null });
+    const id = c.req.param('id');
+    await deleteEntryRoute(c.env.DB, id);
+    return c.json({ success: true });
   } catch (err) {
     console.error('DELETE /api/entry-routes/:id error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// GET /api/entry-routes/:id/funnel
+entryRoutes.get('/api/entry-routes/:id/funnel', async (c) => {
+  try {
+    const id = c.req.param('id');
+    const route = await getEntryRouteById(c.env.DB, id);
+    if (!route) return c.json({ success: false, error: 'Not found' }, 404);
+    const funnel = await getEntryRouteFunnel(c.env.DB, id);
+    return c.json({ success: true, data: funnel });
+  } catch (err) {
+    console.error('GET /api/entry-routes/:id/funnel error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });

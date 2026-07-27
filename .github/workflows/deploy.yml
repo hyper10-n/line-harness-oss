@@ -22,7 +22,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
       - run: pnpm --filter worker typecheck
+      - run: pnpm --filter worker test
       - run: pnpm test:webhook-relay
 
   deploy-worker:
@@ -36,18 +38,20 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: npx tsc -p packages/line-sdk/tsconfig.json
-      - run: npx wrangler deploy
+      - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
+      # vite build が dist/client (ASSETS binding の配信元) を生成する
+      - run: pnpm --filter worker build
+      - run: npx wrangler deploy --env production
         working-directory: apps/worker
 
   deploy-liff:
     needs: typecheck
     runs-on: ubuntu-latest
     env:
-      VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
-      VITE_API_URL: ${{ vars.VITE_API_URL }}
-      VITE_BOT_BASIC_ID: ${{ vars.VITE_BOT_BASIC_ID }}
-      VITE_LP_VISIT_POINT_ID: ${{ vars.VITE_LP_VISIT_POINT_ID }}
+      # upstream React LIFF が読むのは VITE_API_BASE / VITE_DEFAULT_LIFF_ID の2つ。
+      # 既存のGitHub variables (VITE_API_URL / VITE_LIFF_ID) から詰め替える
+      VITE_API_BASE: ${{ vars.VITE_API_URL }}
+      VITE_DEFAULT_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

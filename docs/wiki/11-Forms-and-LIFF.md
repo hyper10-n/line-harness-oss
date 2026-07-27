@@ -4,7 +4,7 @@
 
 LINE Harnessのフォーム機能は、LINE内で動作するアンケート・回答フォームを提供する。LIFF (LINE Front-end Framework) を利用してLINEアプリ内にWebフォームを表示し、回答データを収集する。フォーム送信時に自動でタグ付与・シナリオ登録・メタデータ保存を実行できる。
 
-L-stepの「回答フォーム」に相当する機能。
+L社の「回答フォーム」に相当する機能。
 
 ## データモデル
 
@@ -102,7 +102,7 @@ LIFF (LINE Front-end Framework) は、LINEアプリ内でWebアプリを開く�
 
 1. LINE Developers Consoleで LIFF アプリを作成
 2. エンドポイントURLにフォーム表示ページを設定
-3. `LIFF_URL` 環境変数に LIFF URL（例: `https://liff.line.me/YOUR_LOGIN_CHANNEL_ID-xxxxxxxx`）を設定
+3. `LIFF_URL` 環境変数に LIFF URL（例: `https://liff.line.me/2009554425-xxxxxxxx`）を設定
 
 ### フォーム表示URL
 
