@@ -7,7 +7,7 @@ LINE公式アカウントのWebhook URLは1つしか設定できない。
 
 Webhook Relay Workerを間に挟み、3系統へ転送する。
 
-```
+```text
 LINE Platform
     │
     │ POST /webhook (X-Line-Signature付き)
@@ -104,7 +104,7 @@ Cloudflare Dashboard → magical-pass.com のゾーンで：
 2. Messaging API チャネルを選択
 3. **Messaging API → Webhook settings → Webhook URL** を変更:
 
-```
+```text
 変更前: https://rcv.linestep.net/v3/call/1657898203
 変更後: https://wh.magical-pass.com/webhook
 ```
@@ -127,7 +127,7 @@ Cloudflare Dashboard → magical-pass.com のゾーンで：
 
 問題が起きた場合、LINE Developers Console の Webhook URL を元に戻すだけ：
 
-```
+```text
 https://rcv.linestep.net/v3/call/1657898203
 ```
 
