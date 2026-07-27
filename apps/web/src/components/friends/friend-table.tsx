@@ -89,7 +89,7 @@ export default function FriendTable({ friends, allTags, onRefresh }: FriendTable
               ステータス
             </th>
             <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
-              タグ
+              タグ / 流入
             </th>
             <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
               登録日
@@ -148,14 +148,19 @@ export default function FriendTable({ friends, allTags, onRefresh }: FriendTable
                     )}
                   </td>
 
-                  {/* Tags */}
+                  {/* Tags + Ref */}
                   <td className="px-4 py-3">
                     <div className="flex flex-wrap gap-1">
+                      {(friend as unknown as { refCode?: string }).refCode && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-700">
+                          {(friend as unknown as { refCode: string }).refCode}
+                        </span>
+                      )}
                       {friend.tags.length > 0 ? (
                         friend.tags.map((tag) => <TagBadge key={tag.id} tag={tag} />)
-                      ) : (
+                      ) : !((friend as unknown as { refCode?: string }).refCode) ? (
                         <span className="text-xs text-gray-400">なし</span>
-                      )}
+                      ) : null}
                     </div>
                   </td>
 
@@ -184,6 +189,22 @@ export default function FriendTable({ friends, allTags, onRefresh }: FriendTable
                           <p className="text-xs font-semibold text-gray-500 mb-1">LINE ユーザーID</p>
                           <p className="text-xs text-gray-600 font-mono">{friend.lineUserId}</p>
                         </div>
+
+                        {/* IG account attribution (written by IG Harness cross-link, first touch) */}
+                        {(() => {
+                          const meta = (friend as unknown as { metadata?: Record<string, unknown> }).metadata
+                          const igUsername = meta?.ig_account_username as string | undefined
+                          const igAccountId = meta?.ig_account_id as string | undefined
+                          if (!igUsername && !igAccountId) return null
+                          return (
+                            <div>
+                              <p className="text-xs font-semibold text-gray-500 mb-1">流入元 Instagram</p>
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-pink-100 text-pink-700">
+                                IG: {igUsername ? `@${igUsername}` : igAccountId} 経由
+                              </span>
+                            </div>
+                          )
+                        })()}
 
                         {/* Tag management */}
                         <div>

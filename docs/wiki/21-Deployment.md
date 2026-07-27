@@ -9,9 +9,8 @@ LINE Harness のローカル開発、本番デプロイ、CI/CD の完全ガイ�
 ```
 line-harness/
 ├── apps/
-│   ├── worker/        # Cloudflare Workers API サーバー
-│   ├── web/           # Next.js 管理パネル
-│   └── liff/          # LIFF フロントエンド (Vite)
+│   ├── worker/        # Cloudflare Workers API サーバー + LIFF フロントエンド
+│   └── web/           # Next.js 管理パネル
 ├── packages/
 │   ├── db/            # D1 データベースクエリ + schema.sql
 │   ├── sdk/           # @line-harness/sdk (TypeScript SDK)
@@ -99,7 +98,7 @@ pnpm deploy:worker
 ### wrangler.toml 設定
 
 ```toml
-name = "line-crm-worker"
+name = "your-worker-name"
 main = "src/index.ts"
 compatibility_date = "2024-12-01"
 workers_dev = true
@@ -189,7 +188,7 @@ pnpm deploy:web
 
 # 2. Cloudflare Pages にデプロイ
 # Dashboard から GitHub リポジトリを接続、または:
-wrangler pages deploy apps/web/.next --project-name=line-crm-admin
+wrangler pages deploy apps/web/.next --project-name=your-admin-name
 ```
 
 ### Pages 設定
@@ -200,23 +199,27 @@ wrangler pages deploy apps/web/.next --project-name=line-crm-admin
 
 ---
 
-## LIFF デプロイ
+## LIFF（Worker 統合）
 
-LIFF アプリは `apps/liff/` にあり、Vite でビルドされる。
+LIFF フロントエンドは Worker に統合されています。`@cloudflare/vite-plugin` により `wrangler deploy` 時に Vite ビルドも自動実行され、Workers Static Assets として配信されます。
 
-```bash
-cd apps/liff
-pnpm build
-# => dist/ に出力
+別途の LIFF デプロイは不要です。Worker をデプロイするだけで LIFF も一緒にデプロイされます。
 
-# Cloudflare Pages や Vercel にデプロイ
+### LIFF ビルド時環境変数
+
+Worker デプロイ時に以下の環境変数が必要です（`.env` または環境変数で指定）:
+
+| 変数名 | 説明 |
+|--------|------|
+| `VITE_LIFF_ID` | LIFF ID（例: `2009554425-4IMBmLQ9`） |
+| `VITE_BOT_BASIC_ID` | Bot Basic ID（例: `@123abcde`） |
+
+### LIFF エンドポイント URL
+
+LIFF エンドポイント URL は Worker URL と同じです:
 ```
-
-### LIFF 設定
-
-1. LINE Developers Console で LIFF アプリを作成
-2. エンドポイント URL にデプロイ先を設定
-3. `LIFF_URL` 環境変数に LIFF URL を設定
+https://line-harness.your-account.workers.dev
+```
 
 ---
 
@@ -226,14 +229,14 @@ pnpm build
 
 ```bash
 pnpm db:migrate
-# => wrangler d1 execute line-crm --file=packages/db/schema.sql
+# => wrangler d1 execute your-database --file=packages/db/schema.sql
 ```
 
 ### ローカル
 
 ```bash
 pnpm db:migrate:local
-# => wrangler d1 execute line-crm --file=packages/db/schema.sql --local
+# => wrangler d1 execute your-database --file=packages/db/schema.sql --local
 ```
 
 スキーマは `CREATE TABLE IF NOT EXISTS` を使用しているため、冪等に実行可能。既存テーブルはスキップされる。
@@ -276,7 +279,7 @@ wrangler d1 create line-crm
 
 `workers_dev = true` の場合、自動的に割り当てられる:
 ```
-https://line-crm-worker.{account}.workers.dev
+https://your-worker-name.{account}.workers.dev
 ```
 
 ### カスタムドメイン
@@ -334,7 +337,7 @@ https://your-worker.your-subdomain.workers.dev/webhook
 
 - 友だち 1,000 人以下: Cloudflare 無料枠 + LINE スタンダードで月額 ~15,000 円
 - 友だち 10,000 人以下: Cloudflare $5/月 + LINE スタンダード
-- L-step/Utage の月額 30,000円〜と比較して大幅にコスト削減可能
+- L社/U社 の月額 30,000円〜と比較して大幅にコスト削減可能
 
 ---
 
@@ -350,4 +353,36 @@ curl -H "Authorization: Bearer YOUR_API_KEY" \
 
 # Swagger UI
 open https://your-worker.your-subdomain.workers.dev/docs
+```
+
+---
+
+## 既存環境のマイグレーション（LIFF 統合）
+
+LIFF フロントエンドが Worker に統合されました。
+別途デプロイしていた LIFF アプリ（CF Pages 等）は不要になります。
+
+### 手順
+
+1. **リポジトリを最新に更新**
+
+```bash
+git pull origin main && pnpm install
+```
+
+2. **Worker を再デプロイ（LIFF も自動ビルド・配信）**
+
+```bash
+VITE_LIFF_ID=xxx VITE_BOT_BASIC_ID=@xxx pnpm deploy:worker
+```
+
+3. **LINE Developers Console で LIFF エンドポイント URL を変更**
+   - LINE Login チャネル → LIFF タブ → エンドポイント URL
+   - 旧: `https://lh-liff-xxxxx.pages.dev`
+   - 新: `https://line-harness.your-account.workers.dev`
+
+4. **(任意) 旧 LIFF の CF Pages プロジェクトを削除**
+
+```bash
+npx wrangler pages project delete lh-liff-xxxxx
 ```

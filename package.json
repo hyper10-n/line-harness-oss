@@ -1,6 +1,6 @@
 {
   "name": "line-oss-crm",
-  "version": "0.1.0",
+  "version": "0.17.0",
   "private": true,
   "description": "Open-source LINE Official Account CRM/marketing automation",
   "scripts": {
@@ -11,14 +11,21 @@
     "deploy:webhook-relay": "pnpm --filter line-webhook-relay run deploy",
     "deploy:web": "pnpm --filter web build",
     "test:webhook-relay": "pnpm --filter line-webhook-relay run test",
-    "db:migrate": "wrangler d1 execute line-crm --file=packages/db/schema.sql -c apps/worker/wrangler.toml",
-    "db:migrate:local": "wrangler d1 execute line-crm --file=packages/db/schema.sql -c apps/worker/wrangler.toml --local"
+    "db:bootstrap:local": "wrangler d1 execute line-harness --file=packages/db/bootstrap.sql -c apps/worker/wrangler.toml --local",
+    "deploy:setup": "node packages/create-line-harness/dist/index.js",
+    "deploy:update": "node packages/create-line-harness/dist/index.js update",
+    "sandbox:create-line-harness": "bash scripts/run-create-line-harness-sandbox.sh",
+    "test:scripts": "vitest run --config vitest.config.ts",
+    "build:bundle": "tsx scripts/release/build-bundle.ts"
   },
   "packageManager": "pnpm@9.15.4",
   "engines": {
     "node": ">=20"
   },
   "devDependencies": {
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "wrangler": "4",
+    "tsx": "^4.21.0",
+    "vitest": "^2.1.0"
   }
 }

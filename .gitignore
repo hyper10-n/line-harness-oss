@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-mcp/
+*.tsbuildinfo
 .next/
 .wrangler/
 .vercel/
@@ -7,10 +9,16 @@ dist/
 .env.local
 *.log
 .DS_Store
+.mcp.json
+*.toml.bak
 .env.production
 .env.staging
 apps/web/out/
-docs/superpowers/
+apps/worker/dist/
 apps/liff/dist/
+.worktrees/
+.claude/worktrees/
+.line-harness-setup.json
+.line-harness-config.json
+docs/superpowers/
 test-results/
-*.tsbuildinfo

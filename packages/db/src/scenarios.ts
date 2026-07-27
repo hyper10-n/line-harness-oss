@@ -1,7 +1,9 @@
 import { jstNow } from './utils.js';
+import { computeNextDeliveryAt } from './scenario-schedule.js';
 export type ScenarioTriggerType = 'friend_add' | 'tag_added' | 'manual';
 export type MessageType = 'text' | 'image' | 'flex';
 export type FriendScenarioStatus = 'active' | 'paused' | 'completed';
+export type DeliveryMode = 'relative' | 'elapsed' | 'absolute_time';
 
 export interface Scenario {
   id: string;
@@ -9,7 +11,9 @@ export interface Scenario {
   description: string | null;
   trigger_type: ScenarioTriggerType;
   trigger_tag_id: string | null;
+  line_account_id: string | null;
   is_active: number;
+  delivery_mode: DeliveryMode;
   created_at: string;
   updated_at: string;
 }
@@ -24,6 +28,11 @@ export interface ScenarioStep {
   condition_type: string | null;
   condition_value: string | null;
   next_step_on_false: number | null;
+  offset_days: number | null;
+  offset_minutes: number | null;
+  delivery_time: string | null;
+  template_id: string | null;
+  on_reach_tag_id: string | null;
   created_at: string;
 }
 
@@ -87,6 +96,7 @@ export interface CreateScenarioInput {
   description?: string | null;
   triggerType: ScenarioTriggerType;
   triggerTagId?: string | null;
+  deliveryMode?: DeliveryMode;
 }
 
 export async function createScenario(
@@ -98,8 +108,8 @@ export async function createScenario(
 
   await db
     .prepare(
-      `INSERT INTO scenarios (id, name, description, trigger_type, trigger_tag_id, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      `INSERT INTO scenarios (id, name, description, trigger_type, trigger_tag_id, is_active, delivery_mode, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -107,6 +117,7 @@ export async function createScenario(
       input.description ?? null,
       input.triggerType,
       input.triggerTagId ?? null,
+      input.deliveryMode ?? 'relative',
       now,
       now,
     )
@@ -191,6 +202,11 @@ export interface CreateScenarioStepInput {
   conditionType?: string | null;
   conditionValue?: string | null;
   nextStepOnFalse?: number | null;
+  offsetDays?: number | null;
+  offsetMinutes?: number | null;
+  deliveryTime?: string | null;
+  templateId?: string | null;
+  onReachTagId?: string | null;
 }
 
 export async function createScenarioStep(
@@ -202,8 +218,13 @@ export async function createScenarioStep(
 
   await db
     .prepare(
-      `INSERT INTO scenario_steps (id, scenario_id, step_order, delay_minutes, message_type, message_content, condition_type, condition_value, next_step_on_false, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO scenario_steps
+       (id, scenario_id, step_order, delay_minutes, message_type, message_content,
+        condition_type, condition_value, next_step_on_false,
+        offset_days, offset_minutes, delivery_time,
+        template_id, on_reach_tag_id,
+        created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -215,6 +236,11 @@ export async function createScenarioStep(
       input.conditionType ?? null,
       input.conditionValue ?? null,
       input.nextStepOnFalse ?? null,
+      input.offsetDays ?? null,
+      input.offsetMinutes ?? null,
+      input.deliveryTime ?? null,
+      input.templateId ?? null,
+      input.onReachTagId ?? null,
       now,
     )
     .run();
@@ -226,7 +252,21 @@ export async function createScenarioStep(
 }
 
 export type UpdateScenarioStepInput = Partial<
-  Pick<ScenarioStep, 'step_order' | 'delay_minutes' | 'message_type' | 'message_content' | 'condition_type' | 'condition_value' | 'next_step_on_false'>
+  Pick<
+    ScenarioStep,
+    | 'step_order'
+    | 'delay_minutes'
+    | 'message_type'
+    | 'message_content'
+    | 'condition_type'
+    | 'condition_value'
+    | 'next_step_on_false'
+    | 'offset_days'
+    | 'offset_minutes'
+    | 'delivery_time'
+    | 'template_id'
+    | 'on_reach_tag_id'
+  >
 >;
 
 export async function updateScenarioStep(
@@ -264,6 +304,26 @@ export async function updateScenarioStep(
   if (updates.next_step_on_false !== undefined) {
     fields.push('next_step_on_false = ?');
     values.push(updates.next_step_on_false);
+  }
+  if (updates.offset_days !== undefined) {
+    fields.push('offset_days = ?');
+    values.push(updates.offset_days);
+  }
+  if (updates.offset_minutes !== undefined) {
+    fields.push('offset_minutes = ?');
+    values.push(updates.offset_minutes);
+  }
+  if (updates.delivery_time !== undefined) {
+    fields.push('delivery_time = ?');
+    values.push(updates.delivery_time);
+  }
+  if (updates.template_id !== undefined) {
+    fields.push('template_id = ?');
+    values.push(updates.template_id);
+  }
+  if (updates.on_reach_tag_id !== undefined) {
+    fields.push('on_reach_tag_id = ?');
+    values.push(updates.on_reach_tag_id);
   }
 
   if (fields.length > 0) {
@@ -305,27 +365,42 @@ export async function enrollFriendInScenario(
   db: D1Database,
   friendId: string,
   scenarioId: string,
-): Promise<FriendScenario> {
+): Promise<FriendScenario | null> {
   const id = crypto.randomUUID();
   const now = jstNow();
 
-  // Get the first step to calculate next_delivery_at
+  // delivery_mode を取得（migration 037 適用前の DB では 'relative' が DEFAULT で既に入っている）
+  const scenarioRow = await db
+    .prepare(`SELECT delivery_mode FROM scenarios WHERE id = ?`)
+    .bind(scenarioId)
+    .first<{ delivery_mode: DeliveryMode }>();
+  if (!scenarioRow) return null;
+
   const firstStep = await db
     .prepare(
-      `SELECT * FROM scenario_steps WHERE scenario_id = ? ORDER BY step_order ASC LIMIT 1`,
+      `SELECT step_order, delay_minutes, offset_days, offset_minutes, delivery_time
+       FROM scenario_steps WHERE scenario_id = ? ORDER BY step_order ASC LIMIT 1`,
     )
     .bind(scenarioId)
-    .first<{ step_order: number; delay_minutes: number }>();
+    .first<{
+      step_order: number;
+      delay_minutes: number;
+      offset_days: number | null;
+      offset_minutes: number | null;
+      delivery_time: string | null;
+    }>();
 
   // A scenario with no steps is immediately completed — no stuck active enrollment.
   if (!firstStep) {
-    await db
+    const result = await db
       .prepare(
-        `INSERT INTO friend_scenarios (id, friend_id, scenario_id, current_step_order, status, started_at, next_delivery_at, updated_at)
+        `INSERT OR IGNORE INTO friend_scenarios (id, friend_id, scenario_id, current_step_order, status, started_at, next_delivery_at, updated_at)
          VALUES (?, ?, ?, 0, 'completed', ?, NULL, ?)`,
       )
       .bind(id, friendId, scenarioId, now, now)
       .run();
+
+    if (!result.meta.changes || result.meta.changes === 0) return null;
 
     return (await db
       .prepare(`SELECT * FROM friend_scenarios WHERE id = ?`)
@@ -333,16 +408,30 @@ export async function enrollFriendInScenario(
       .first<FriendScenario>())!;
   }
 
-  const nextDeliveryAt = new Date(Date.now() + 9 * 60 * 60_000 + firstStep.delay_minutes * 60_000)
-    .toISOString().slice(0, -1) + '+09:00';
+  const enrolledAtDate = new Date(Date.now() + 9 * 60 * 60_000);
+  const nextDeliveryDate = computeNextDeliveryAt(
+    { delivery_mode: scenarioRow.delivery_mode },
+    firstStep,
+    { enrolledAt: enrolledAtDate, previousDeliveredAt: enrolledAtDate, now: enrolledAtDate },
+  );
+  const nextDeliveryAt = nextDeliveryDate.toISOString().slice(0, -1) + '+09:00';
 
-  await db
+  // current_step_order is initialized to -1 (NOT 0) so that the step-delivery
+  // service's `steps.find(s => s.step_order > fs.current_step_order)` lookup
+  // matches the very first step (step_order=0).
+  // If we initialize to 0, scenarios that only have a step_order=0 step are
+  // silently completed without delivering anything (because no step has
+  // step_order > 0). This was observed in production on 2026-04-27 where
+  // ~10 friend_scenarios silently completed for a 46-hour window.
+  const result = await db
     .prepare(
-      `INSERT INTO friend_scenarios (id, friend_id, scenario_id, current_step_order, status, started_at, next_delivery_at, updated_at)
-       VALUES (?, ?, ?, 0, 'active', ?, ?, ?)`,
+      `INSERT OR IGNORE INTO friend_scenarios (id, friend_id, scenario_id, current_step_order, status, started_at, next_delivery_at, updated_at)
+       VALUES (?, ?, ?, -1, 'active', ?, ?, ?)`,
     )
     .bind(id, friendId, scenarioId, now, nextDeliveryAt, now)
     .run();
+
+  if (!result.meta.changes || result.meta.changes === 0) return null;
 
   return (await db
     .prepare(`SELECT * FROM friend_scenarios WHERE id = ?`)
@@ -358,15 +447,55 @@ export async function getFriendScenariosDueForDelivery(
   // to handle mixed timestamp formats (Z and +09:00) during migration
   const result = await db
     .prepare(
-      `SELECT * FROM friend_scenarios
-       WHERE status = 'active'
-         AND next_delivery_at IS NOT NULL`,
+      `SELECT fs.* FROM friend_scenarios fs
+       INNER JOIN scenarios s ON fs.scenario_id = s.id
+       WHERE fs.status = 'active'
+         AND s.is_active = 1
+         AND fs.next_delivery_at IS NOT NULL`,
     )
     .all<FriendScenario>();
   const nowMs = new Date(now).getTime();
   return result.results
     .filter((fs) => new Date(fs.next_delivery_at!).getTime() <= nowMs)
     .sort((a, b) => new Date(a.next_delivery_at!).getTime() - new Date(b.next_delivery_at!).getTime());
+}
+
+/**
+ * Optimistic lock: claim a friend_scenario for delivery.
+ * Only succeeds if status='active' and current_step_order matches.
+ * Returns true if claimed, false if another worker already processed it.
+ */
+export async function claimFriendScenarioForDelivery(
+  db: D1Database,
+  id: string,
+  expectedStepOrder: number,
+): Promise<boolean> {
+  const now = jstNow();
+  const result = await db
+    .prepare(
+      `UPDATE friend_scenarios
+       SET status = 'delivering', updated_at = ?
+       WHERE id = ? AND status = 'active' AND current_step_order = ?`,
+    )
+    .bind(now, id, expectedStepOrder)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+/**
+ * Crash recovery: reset friend_scenarios stuck in 'delivering' for over 5 minutes back to 'active'.
+ */
+export async function recoverStuckDeliveries(db: D1Database): Promise<number> {
+  const fiveMinAgo = new Date(Date.now() + 9 * 60 * 60_000 - 5 * 60_000);
+  const threshold = fiveMinAgo.toISOString().slice(0, -1) + '+09:00';
+  const result = await db
+    .prepare(
+      `UPDATE friend_scenarios SET status = 'active', updated_at = ?
+       WHERE status = 'delivering' AND updated_at < ?`,
+    )
+    .bind(jstNow(), threshold)
+    .run();
+  return result.meta.changes ?? 0;
 }
 
 export async function advanceFriendScenario(
@@ -381,6 +510,7 @@ export async function advanceFriendScenario(
       `UPDATE friend_scenarios
        SET current_step_order = ?,
            next_delivery_at = ?,
+           status = 'active',
            updated_at = ?
        WHERE id = ?`,
     )

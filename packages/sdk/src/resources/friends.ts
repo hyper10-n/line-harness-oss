@@ -2,13 +2,24 @@ import type { HttpClient } from '../http.js'
 import type { ApiResponse, PaginatedData, Friend, FriendListParams, MessageType } from '../types.js'
 
 export class FriendsResource {
-  constructor(private readonly http: HttpClient) {}
+  constructor(
+    private readonly http: HttpClient,
+    private readonly defaultAccountId?: string,
+  ) {}
 
   async list(params?: FriendListParams): Promise<PaginatedData<Friend>> {
     const query = new URLSearchParams()
     if (params?.limit !== undefined) query.set('limit', String(params.limit))
     if (params?.offset !== undefined) query.set('offset', String(params.offset))
     if (params?.tagId) query.set('tagId', params.tagId)
+    if (params?.search) query.set('search', params.search)
+    if (params?.metadata) {
+      for (const [key, value] of Object.entries(params.metadata)) {
+        query.set(`metadata.${key}`, String(value))
+      }
+    }
+    const accountId = params?.accountId ?? this.defaultAccountId
+    if (accountId) query.set('lineAccountId', accountId)
     const qs = query.toString()
     const path = qs ? `/api/friends?${qs}` : '/api/friends'
     const res = await this.http.get<ApiResponse<PaginatedData<Friend>>>(path)
@@ -33,10 +44,18 @@ export class FriendsResource {
     await this.http.delete(`/api/friends/${friendId}/tags/${tagId}`)
   }
 
-  async sendMessage(friendId: string, content: string, messageType: MessageType = 'text'): Promise<{ messageId: string }> {
+  async sendMessage(
+    friendId: string,
+    content: string,
+    messageType: MessageType = 'text',
+    altText?: string,
+    options?: { trackLinks?: boolean },
+  ): Promise<{ messageId: string }> {
     const res = await this.http.post<ApiResponse<{ messageId: string }>>(`/api/friends/${friendId}/messages`, {
       messageType,
       content,
+      ...(altText ? { altText } : {}),
+      ...(options?.trackLinks !== undefined ? { trackLinks: options.trackLinks } : {}),
     })
     return res.data
   }

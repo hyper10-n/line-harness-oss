@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# 連続pushでmigration適用やデプロイ順序が逆転しないよう直列化する
+# (cancel-in-progressにしないのは、migration適用中のrunを殺さないため)
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 env:
   CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
@@ -22,7 +28,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
       - run: pnpm --filter worker typecheck
+      - run: pnpm --filter worker test
       - run: pnpm test:webhook-relay
 
   deploy-worker:
@@ -36,18 +44,47 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: npx tsc -p packages/line-sdk/tsconfig.json
-      - run: npx wrangler deploy
+      - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
+      # _migrations 記帳式ランナー(upstream deploy-cloudflare-worker.yml から移植)。
+      # 初回は packages/db/prod-sync-seed-migrations.sql のシードが前提(PR のカットオーバー手順参照)
+      - name: Run pending D1 migrations
+        run: |
+          d1() { npx wrangler d1 execute line-crm -c apps/worker/wrangler.toml --env production --remote "$@"; }
+          d1 --command "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+          for f in $(ls packages/db/migrations/*.sql | sort); do
+            name=$(basename "$f")
+            applied=$(d1 --command "SELECT name FROM _migrations WHERE name = '${name}'" --json \
+              | node -e "const d=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));console.log(d[0]?.results?.length||0)")
+            if [ "$applied" = "0" ]; then
+              echo "Applying: $name"
+              d1 --file="$f"
+              d1 --command "INSERT INTO _migrations (name, applied_at) VALUES ('${name}', datetime('now'))"
+            else
+              echo "Skipped: $name"
+            fi
+          done
+      # CLOUDFLARE_ENV=production で vite build すると dist/line_harness/wrangler.json に
+      # [env.production] の実値(name=line-crm-worker, 本番D1, mkルート)が焼き込まれる。
+      # デプロイは生成済み config を --config で直接使う(upstream の CI と同方式)
+      - run: pnpm --filter worker build
+        env:
+          CLOUDFLARE_ENV: production
+          VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
+          VITE_BOT_BASIC_ID: ${{ vars.VITE_BOT_BASIC_ID }}
+          VITE_CALENDAR_CONNECTION_ID: ${{ vars.VITE_CALENDAR_CONNECTION_ID }}
+      - run: npx wrangler deploy --config dist/line_harness/wrangler.json
         working-directory: apps/worker
 
   deploy-liff:
-    needs: typecheck
+    # WorkerのAPI/migrationが先に出てからフロントを公開する(新画面が旧APIを
+    # 向いたまま取り残されるのを防ぐ)
+    needs: [typecheck, deploy-worker]
     runs-on: ubuntu-latest
     env:
-      VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
-      VITE_API_URL: ${{ vars.VITE_API_URL }}
-      VITE_BOT_BASIC_ID: ${{ vars.VITE_BOT_BASIC_ID }}
-      VITE_LP_VISIT_POINT_ID: ${{ vars.VITE_LP_VISIT_POINT_ID }}
+      # upstream React LIFF が読むのは VITE_API_BASE / VITE_DEFAULT_LIFF_ID の2つ。
+      # 既存のGitHub variables (VITE_API_URL / VITE_LIFF_ID) から詰め替える
+      VITE_API_BASE: ${{ vars.VITE_API_URL }}
+      VITE_DEFAULT_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -61,7 +98,7 @@ jobs:
         working-directory: apps/liff
 
   deploy-web:
-    needs: typecheck
+    needs: [typecheck, deploy-worker]
     runs-on: ubuntu-latest
     env:
       NEXT_PUBLIC_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}

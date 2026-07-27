@@ -5,7 +5,7 @@
 Workers のデプロイ設定ファイル。パス: `apps/worker/wrangler.toml`
 
 ```toml
-name = "line-crm-worker"
+name = "your-worker-name"
 main = "src/index.ts"
 compatibility_date = "2024-12-01"
 workers_dev = true
@@ -26,7 +26,7 @@ crons = ["*/5 * * * *"]
 
 | フィールド | 値 | 説明 |
 |-----------|-----|------|
-| `name` | `line-crm-worker` | Workers の名前（デプロイ先URLに影響） |
+| `name` | `your-worker-name` | Workers の名前（デプロイ先URLに影響） |
 | `main` | `src/index.ts` | エントリーポイント |
 | `compatibility_date` | `2024-12-01` | Workers ランタイム互換日 |
 | `workers_dev` | `true` | `*.workers.dev` サブドメインを有効化 |
@@ -90,7 +90,8 @@ Next.js 管理画面で必要な環境変数。Vercel / CF Pages のダッシュ
 | 変数名 | 説明 | 例 |
 |--------|------|-----|
 | `NEXT_PUBLIC_API_URL` | Workers API URL | `https://your-worker.your-subdomain.workers.dev` |
-| `NEXT_PUBLIC_API_KEY` | API 認証キー（API_KEY と同値） | `sk-my-secret-key` |
+
+> **セキュリティ注意**: APIキーはログイン画面で入力する方式です。`NEXT_PUBLIC_*` にAPIキーを絶対に設定しないでください。クライアントバンドルに埋め込まれ、第三者から抽出可能になります。
 
 ## D1 データベースセットアップ
 
@@ -107,21 +108,21 @@ npx wrangler d1 create line-crm
 
 ```bash
 # 本番
-npx wrangler d1 execute line-crm --file=packages/db/schema.sql
+npx wrangler d1 execute your-database --file=packages/db/schema.sql
 
 # ローカル開発
 pnpm db:migrate:local
-# = wrangler d1 execute line-crm --file=packages/db/schema.sql --local
+# = wrangler d1 execute your-database --file=packages/db/schema.sql --local
 ```
 
 ### D1 ダッシュボード確認
 
 ```bash
 # テーブル一覧確認
-npx wrangler d1 execute line-crm --command="SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+npx wrangler d1 execute your-database --command="SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 
 # レコード数確認
-npx wrangler d1 execute line-crm --command="SELECT COUNT(*) FROM friends"
+npx wrangler d1 execute your-database --command="SELECT COUNT(*) FROM friends"
 ```
 
 ### D1 バインディング
@@ -178,20 +179,26 @@ crons = ["0 * * * *"]
 
 ## CORS 設定
 
-MVP では全オリジン許可:
+管理画面は Cookie 認証を使うため、CORS は全許可ではなく管理画面の
+Origin だけを許可します。初回セットアップ / アップデート時に
+`create-line-harness` が次の Worker シークレットを設定します。
 
-```typescript
-// apps/worker/src/index.ts
-app.use('*', cors({ origin: '*' }));
+```bash
+ADMIN_ORIGIN=https://<admin>.pages.dev
+ADMIN_ALLOW_CROSS_SITE=true
 ```
 
-本番環境では管理画面のドメインに制限することを推奨:
+Cloudflare Pages のデプロイ直後に表示される
+`https://<hash>.<admin>.pages.dev` のようなプレビューURLも、同じ Pages
+プロジェクトとして許可されます。まったく別の Pages プロジェクトや別ドメインは
+拒否されます。
 
 ```typescript
 app.use('*', cors({
-  origin: ['https://your-admin.pages.dev', 'https://your-domain.com'],
-  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Authorization', 'Content-Type'],
+  origin: (origin, c) => resolveCorsOrigin(c.env, origin, c.req.url),
+  credentials: true,
+  allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
 }));
 ```
 
