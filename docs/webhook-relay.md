@@ -26,30 +26,30 @@ Webhook Relay Worker (wh.magical-pass.com)
 
 ## セットアップ手順
 
-### 1. Worker のデプロイ
+デプロイは CI/CD（`.github/workflows/deploy.yml`）が既定。main への push で
+テスト → `wrangler deploy` → シークレット同期まで自動で走る。
+
+### 1. GitHub Secrets を登録
+
+シークレットの SSOT は GitHub Secrets。デプロイごとに `wrangler secret bulk` で
+Worker へ同期される。未設定のシークレットはスキップされ Worker 側の現在値が
+保持される（空文字で上書きされる事故はない）。
 
 ```bash
-cd apps/webhook-relay
-pnpm install
-```
-
-### 2. シークレットを設定
-
-```bash
-# Messaging APIチャネルシークレット（relay自身の署名検証用）
-wrangler secret put LINE_CHANNEL_SECRET
+# Messaging APIチャネルシークレット（relay自身の署名検証用。LINE Developers Consoleから取得）
+gh secret set LINE_CHANNEL_SECRET --repo MagicAlPass/line-harness
 
 # Lステップの現在のWebhook URL
-wrangler secret put LSTEP_WEBHOOK_URL
-# → https://rcv.linestep.net/v3/call/1657898203
+gh secret set LSTEP_WEBHOOK_URL --repo MagicAlPass/line-harness \
+  --body "https://rcv.linestep.net/v3/call/1657898203"
 
 # line-mpのWebhook URL（workers.dev URL を使う。理由は下記）
-wrangler secret put LINE_HARNESS_WEBHOOK_URL
-# → https://line-crm-worker.{subdomain}.workers.dev/webhook
+gh secret set LINE_HARNESS_WEBHOOK_URL --repo MagicAlPass/line-harness \
+  --body "https://line-crm-worker.{subdomain}.workers.dev/webhook"
 
 # マジタクAPIのWebhook URL
-wrangler secret put MAGITAKU_WEBHOOK_URL
-# production → https://webhook-production.magical-pass.app/line/webhook
+gh secret set MAGITAKU_WEBHOOK_URL --repo MagicAlPass/line-harness \
+  --body "https://webhook-production.magical-pass.app/line/webhook"
 ```
 
 **`LINE_HARNESS_WEBHOOK_URL` に `https://mk.magical-pass.com/webhook` を設定しないこと。**
@@ -58,7 +58,7 @@ CloudflareはWorkerからの同一ゾーンRouteへのサブリクエストで�
 （リクエストはDNSのオリジンへ素通りする）。line-crm-worker は `workers_dev = true` なので
 workers.dev URL を経由すれば確実にWorkerへ届く。恒久対応としては mk を Workers Custom
 Domain へ移行するか Service Binding 化する選択肢がある。いずれの場合もデプロイ後の
-動作確認（手順6）で line-mp 側に友だち追加イベントが届くことを必ず確認する。
+動作確認（手順5）で line-mp 側に友だち追加イベントが届くことを必ず確認する。
 
 `MAGITAKU_WEBHOOK_URL` は、マジタク側の exported load balancer 設定で
 `webhook-staging.magical-pass.app` / `webhook-production.magical-pass.app` が
@@ -72,16 +72,20 @@ URL を設定する。staging QA で `https://webhook-staging.magical-pass.app/l
 を使う場合は、production worker の secret を上書きせず、別 Cloudflare
 environment / worker / route または staging LINE channel 用 Relay を用意する。
 
-### 3. デプロイ
+### 2. デプロイ
+
+main へのマージ（push）で自動デプロイされる。緊急時の手動デプロイ:
 
 ```bash
-pnpm run deploy
+pnpm deploy:webhook-relay
+# シークレットも手動で入れる場合（通常はCIが同期するので不要）
+cd apps/webhook-relay && wrangler secret put LINE_CHANNEL_SECRET  # ほか3つも同様
 ```
 
 `workers_dev = false` にしているため workers.dev URL では公開されない。
 入口は次手順のカスタムドメイン `wh.magical-pass.com` のみ。
 
-### 4. カスタムドメインの設定
+### 3. カスタムドメインの設定
 
 Cloudflare Dashboard → magical-pass.com のゾーンで：
 
@@ -94,7 +98,7 @@ Cloudflare Dashboard → magical-pass.com のゾーンで：
 2. wrangler.toml の routes 設定で `wh.magical-pass.com/*` を指定済みなので、
    DNS設定後にWorkerが自動でルーティングされる
 
-### 5. LINE Developers Console の Webhook URL を変更
+### 4. LINE Developers Console の Webhook URL を変更
 
 1. [LINE Developers Console](https://developers.line.biz/console/) にログイン
 2. Messaging API チャネルを選択
@@ -108,7 +112,7 @@ Cloudflare Dashboard → magical-pass.com のゾーンで：
 4. **「Verify」ボタン**で疎通確認
 5. **「Use webhook」**が ON になっていることを確認
 
-### 6. 動作確認
+### 5. 動作確認
 
 1. LINE公式アカウントに友だち追加（テスト用アカウントで）
 2. Cloudflare Workers のログで転送結果を確認:

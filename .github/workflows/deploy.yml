@@ -20,6 +20,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter worker typecheck
+      - run: pnpm test:webhook-relay
 
   deploy-worker:
     needs: typecheck
@@ -72,3 +73,36 @@ jobs:
       - run: pnpm --filter web build
       - run: npx wrangler pages deploy out --project-name=line-harness-admin
         working-directory: apps/web
+
+  deploy-webhook-relay:
+    needs: typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: npx wrangler deploy
+        working-directory: apps/webhook-relay
+      # GitHub SecretsをSSOTとしてデプロイごとに同期する（手動のwrangler secret put忘れを防ぐ）。
+      # 未設定のsecretはスキップし、Worker側の現在値を保持する（空文字で上書きしない）
+      - name: Sync worker secrets
+        working-directory: apps/webhook-relay
+        env:
+          LINE_CHANNEL_SECRET: ${{ secrets.LINE_CHANNEL_SECRET }}
+          LSTEP_WEBHOOK_URL: ${{ secrets.LSTEP_WEBHOOK_URL }}
+          LINE_HARNESS_WEBHOOK_URL: ${{ secrets.LINE_HARNESS_WEBHOOK_URL }}
+          MAGITAKU_WEBHOOK_URL: ${{ secrets.MAGITAKU_WEBHOOK_URL }}
+        run: |
+          for name in LINE_CHANNEL_SECRET LSTEP_WEBHOOK_URL LINE_HARNESS_WEBHOOK_URL MAGITAKU_WEBHOOK_URL; do
+            if [ -z "${!name}" ]; then
+              echo "::warning::$name is not set in GitHub Secrets — skipped (worker keeps its current value)"
+            fi
+          done
+          jq -n 'env | {LINE_CHANNEL_SECRET, LSTEP_WEBHOOK_URL, LINE_HARNESS_WEBHOOK_URL, MAGITAKU_WEBHOOK_URL} | with_entries(select(.value != null and .value != ""))' > "$RUNNER_TEMP/relay-secrets.json"
+          if [ "$(jq length "$RUNNER_TEMP/relay-secrets.json")" -gt 0 ]; then
+            npx wrangler secret bulk "$RUNNER_TEMP/relay-secrets.json"
+          fi
