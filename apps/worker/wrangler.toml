@@ -69,6 +69,12 @@ routes = [
   { pattern = "mk.magical-pass.com/*", zone_name = "magical-pass.com" }
 ]
 
+[env.production.vars]
+# 管理画面の Cookie セッション認証は ADMIN_ORIGIN の許可リストが無いと
+# CORS (ACAO ヘッダ) が付かずログイン不能になる。admin/mk は同一登録
+# ドメインなので SameSite=Lax のままでよく ADMIN_ALLOW_CROSS_SITE は不要
+ADMIN_ORIGIN = "https://admin.magical-pass.com"
+
 [env.production.assets]
 directory = "dist/client"
 binding = "ASSETS"
