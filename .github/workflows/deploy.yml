@@ -57,13 +57,16 @@ jobs:
               echo "Skipped: $name"
             fi
           done
-      # vite build が dist/client (ASSETS binding の配信元) を生成する。VITE_* はLIFFアセット用
+      # CLOUDFLARE_ENV=production で vite build すると dist/line_harness/wrangler.json に
+      # [env.production] の実値(name=line-crm-worker, 本番D1, mkルート)が焼き込まれる。
+      # デプロイは生成済み config を --config で直接使う(upstream の CI と同方式)
       - run: pnpm --filter worker build
         env:
+          CLOUDFLARE_ENV: production
           VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
           VITE_BOT_BASIC_ID: ${{ vars.VITE_BOT_BASIC_ID }}
           VITE_CALENDAR_CONNECTION_ID: ${{ vars.VITE_CALENDAR_CONNECTION_ID }}
-      - run: npx wrangler deploy --env production
+      - run: npx wrangler deploy --config dist/line_harness/wrangler.json
         working-directory: apps/worker
 
   deploy-liff:

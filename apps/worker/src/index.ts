@@ -329,6 +329,14 @@ app.get('/r/:ref', async (c) => {
   if (page && PAGE_PASSTHROUGH_ALLOWED.has(page)) liffParams.set('page', page);
   const id = c.req.query('id');
   if (id) liffParams.set('id', id);
+  // 広告クリックID・UTMのパススルー。/auth/line はこれらを /r/:ref へ丸ごと
+  // 転送してくるが、ここで組み直す liffParams に載せないと最終的な LIFF URL
+  // から広告アトリビューションが全て欠落する(/auth/line 側のパラメータ集合と
+  // 同期させること)
+  for (const key of ['gclid', 'fbclid', 'twclid', 'ttclid', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term']) {
+    const value = c.req.query(key);
+    if (value) liffParams.set(key, value);
+  }
   const liffTarget = liffParams.toString() ? `${liffUrl}?${liffParams.toString()}` : liffUrl;
 
   // Help link carries the *resolved* liff target as `t=` so the help page
