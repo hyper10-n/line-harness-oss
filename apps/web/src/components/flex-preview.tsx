@@ -208,14 +208,12 @@ function RenderSpacer({ node }: { node: FlexSpacer }) {
 
 function RenderBox({ node }: { node: FlexBox }) {
   const isHorizontal = node.layout === 'horizontal' || node.layout === 'baseline'
-  const gap = spacingPx(node.spacing)
 
   return (
     <div
       style={{
         display: 'flex',
         flexDirection: isHorizontal ? 'row' : 'column',
-        gap: gap !== '0px' ? gap : undefined,
         backgroundColor: node.backgroundColor,
         borderRadius: node.cornerRadius ? spacingPx(node.cornerRadius) : undefined,
         padding: node.paddingAll ? spacingPx(node.paddingAll) : undefined,
@@ -231,8 +229,17 @@ function RenderBox({ node }: { node: FlexBox }) {
         if (!child || typeof child !== 'object') return null
         const childMargin = 'margin' in child ? child.margin : undefined
         const childFlex = 'flex' in child ? child.flex : undefined
+        // LINE Flexのmarginは親のspacingより優先され、どちらも主軸方向の
+        // 「直前のコンポーネントとの間隔」として働く（gapと加算しない）
         return (
-          <div key={i} style={{ marginTop: i > 0 ? spacingPx(childMargin) : undefined, flex: childFlex }}>
+          <div
+            key={i}
+            style={{
+              [isHorizontal ? 'marginLeft' : 'marginTop']:
+                i > 0 ? spacingPx(childMargin ?? node.spacing) : undefined,
+              flex: childFlex,
+            }}
+          >
             <RenderComponent node={child} />
           </div>
         )
