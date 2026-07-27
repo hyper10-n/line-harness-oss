@@ -110,6 +110,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # web は @line-crm/shared と @line-harness/update-engine/pure を import するため
+      # workspace パッケージのビルドが next build より先に必要
+      - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
       - run: pnpm --filter web build
       - run: npx wrangler pages deploy out --project-name=line-harness-admin
         working-directory: apps/web
