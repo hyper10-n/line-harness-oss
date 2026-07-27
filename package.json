@@ -8,7 +8,9 @@
     "dev:web": "pnpm --filter web dev",
     "build": "pnpm -r build",
     "deploy:worker": "pnpm --filter worker run deploy",
+    "deploy:webhook-relay": "pnpm --filter line-webhook-relay run deploy",
     "deploy:web": "pnpm --filter web build",
+    "test:webhook-relay": "pnpm --filter line-webhook-relay run test",
     "db:migrate": "wrangler d1 execute line-crm --file=packages/db/schema.sql -c apps/worker/wrangler.toml",
     "db:migrate:local": "wrangler d1 execute line-crm --file=packages/db/schema.sql -c apps/worker/wrangler.toml --local"
   },

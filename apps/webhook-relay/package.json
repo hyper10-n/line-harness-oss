@@ -1,0 +1,16 @@
+{
+  "name": "line-webhook-relay",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && tsc --target ES2022 --module NodeNext --moduleResolution NodeNext --lib ES2022 --types @cloudflare/workers-types --skipLibCheck --outDir /tmp/line-webhook-relay-test --noEmit false src/index.ts && RELAY_WORKER_BUILD_PATH=/tmp/line-webhook-relay-test/index.js node --test src/index.test.cjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0",
+    "@cloudflare/workers-types": "^4.20250620.0",
+    "typescript": "^5.7.0"
+  }
+}
