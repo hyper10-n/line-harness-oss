@@ -94,9 +94,12 @@ function showDialog() {
 
       function generate() {
         var val = document.getElementById('utmContent').value.trim().toLowerCase().replace(/\\s+/g, '_');
-        if (!val) return;
-
         var inputError = document.getElementById('inputError');
+        if (!val) {
+          inputError.textContent = 'キーワードを入力してください';
+          inputError.style.display = 'block';
+          return;
+        }
         if (!/^[a-z0-9_]+$/.test(val) || val.length > 50) {
           inputError.textContent = '英数字とアンダースコアのみ・50文字以内で入力してください';
           inputError.style.display = 'block';
