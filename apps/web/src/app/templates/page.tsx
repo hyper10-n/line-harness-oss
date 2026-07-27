@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { api } from '@/lib/api'
 import Header from '@/components/layout/header'
 import CcPromptButton from '@/components/cc-prompt-button'
+import FlexPreview from '@/components/flex-preview'
 
 interface Template {
   id: string
@@ -112,6 +113,18 @@ export default function TemplatesPage() {
       setFormError('メッセージ内容を入力してください')
       return
     }
+    if (form.messageType === 'flex') {
+      try {
+        const parsed = JSON.parse(form.messageContent)
+        if (parsed?.type !== 'bubble' && parsed?.type !== 'carousel') {
+          setFormError('Flex Message はルートが "bubble" または "carousel" の JSON である必要があります')
+          return
+        }
+      } catch {
+        setFormError('Flex Message の JSON が不正です')
+        return
+      }
+    }
     setSaving(true)
     setFormError('')
     try {
@@ -202,6 +215,7 @@ export default function TemplatesPage() {
       {showCreate && (
         <div className="mb-6 bg-white rounded-lg shadow-sm border border-gray-200 p-6">
           <h2 className="text-sm font-semibold text-gray-800 mb-4">新規テンプレートを作成</h2>
+          <div className={`grid gap-6 ${form.messageType === 'flex' ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,420px)]' : ''}`}>
           <div className="space-y-4 max-w-lg">
             <div>
               <label className="block text-xs font-medium text-gray-600 mb-1">テンプレート名 <span className="text-red-500">*</span></label>
@@ -238,11 +252,16 @@ export default function TemplatesPage() {
             <div>
               <label className="block text-xs font-medium text-gray-600 mb-1">メッセージ内容 <span className="text-red-500">*</span></label>
               <textarea
-                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500 resize-none"
-                rows={4}
-                placeholder="メッセージ内容を入力してください"
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500 resize-y"
+                rows={form.messageType === 'flex' ? 12 : 4}
+                placeholder={
+                  form.messageType === 'flex'
+                    ? '{"type":"bubble","body":{"type":"box","layout":"vertical","contents":[...]}}'
+                    : 'メッセージ内容を入力してください'
+                }
                 value={form.messageContent}
                 onChange={(e) => setForm({ ...form, messageContent: e.target.value })}
+                style={{ fontFamily: form.messageType === 'flex' ? 'monospace' : 'inherit' }}
               />
             </div>
 
@@ -264,6 +283,11 @@ export default function TemplatesPage() {
                 キャンセル
               </button>
             </div>
+          </div>
+
+          {form.messageType === 'flex' && (
+            <FlexPreview json={form.messageContent} />
+          )}
           </div>
         </div>
       )}
