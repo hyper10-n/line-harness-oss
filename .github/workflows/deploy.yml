@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# 連続pushでmigration適用やデプロイ順序が逆転しないよう直列化する
+# (cancel-in-progressにしないのは、migration適用中のrunを殺さないため)
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 env:
   CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
@@ -70,7 +76,9 @@ jobs:
         working-directory: apps/worker
 
   deploy-liff:
-    needs: typecheck
+    # WorkerのAPI/migrationが先に出てからフロントを公開する(新画面が旧APIを
+    # 向いたまま取り残されるのを防ぐ)
+    needs: [typecheck, deploy-worker]
     runs-on: ubuntu-latest
     env:
       # upstream React LIFF が読むのは VITE_API_BASE / VITE_DEFAULT_LIFF_ID の2つ。
@@ -90,7 +98,7 @@ jobs:
         working-directory: apps/liff
 
   deploy-web:
-    needs: typecheck
+    needs: [typecheck, deploy-worker]
     runs-on: ubuntu-latest
     env:
       NEXT_PUBLIC_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}

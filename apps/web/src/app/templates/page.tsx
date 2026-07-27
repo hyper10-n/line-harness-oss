@@ -200,6 +200,18 @@ export default function TemplatesPage() {
       setError('内容を空にはできません')
       return
     }
+    if (drawerData.messageType === 'flex' && editContent !== null) {
+      try {
+        const parsed = JSON.parse(editContent)
+        if (parsed?.type !== 'bubble' && parsed?.type !== 'carousel') {
+          setError('Flex Message はルートが "bubble" または "carousel" の JSON である必要があります')
+          return
+        }
+      } catch {
+        setError('Flex Message の JSON が不正です')
+        return
+      }
+    }
     if (editName !== null && !editName.trim()) {
       setError('名前を空にはできません')
       return

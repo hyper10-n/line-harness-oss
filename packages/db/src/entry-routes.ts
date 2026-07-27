@@ -27,6 +27,8 @@ export interface RefTracking {
   utm_source: string | null;
   utm_medium: string | null;
   utm_campaign: string | null;
+  utm_content: string | null;
+  utm_term: string | null;
   user_agent: string | null;
   ip_address: string | null;
   created_at: string;

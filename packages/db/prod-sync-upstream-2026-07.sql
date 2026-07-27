@@ -4,6 +4,13 @@
 -- 適用後は bootstrap.sql とテーブル・カラム・インデックスが完全一致することを検証済み。
 -- 適用手順は PR 本文のカットオーバー手順を参照。
 
+-- 前提条件(適用直前に必ず再確認):
+--   SELECT COUNT(*) FROM broadcasts;        -- 0 であること
+--   SELECT COUNT(*) FROM friend_scenarios;  -- 0 であること
+--   (このファイルは 027/029 でこの2テーブルを DROP→再作成する。行が存在する場合、
+--    FK の ON DELETE CASCADE/SET NULL が子テーブルへ波及するため適用前に要退避)
+PRAGMA defer_foreign_keys = true;
+
 -- ==== from 001_round2.sql ====
 CREATE INDEX IF NOT EXISTS idx_friends_user_id ON friends (user_id);
 CREATE TABLE IF NOT EXISTS users (

@@ -272,12 +272,19 @@ conversions.patch('/api/conversions/events/:id/approval', async (c) => {
 // POST /api/conversions/public-track - public endpoint for lp_visit only (no auth)
 conversions.post('/api/conversions/public-track', async (c) => {
   try {
-    const body = await c.req.json<{
-      conversionPointId: string;
-      friendId: string;
-    }>();
+    let body: { conversionPointId?: unknown; friendId?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, error: 'Invalid JSON body' }, 400);
+    }
 
-    if (!body.conversionPointId || !body.friendId) {
+    const { conversionPointId, friendId } = body;
+    if (
+      typeof conversionPointId !== 'string' || !conversionPointId ||
+      conversionPointId.length > 64 ||
+      typeof friendId !== 'string' || !friendId || friendId.length > 64
+    ) {
       return c.json(
         { success: false, error: 'conversionPointId and friendId are required' },
         400,
@@ -286,8 +293,24 @@ conversions.post('/api/conversions/public-track', async (c) => {
 
     const db = c.env.DB;
 
+    // 認証なしエンドポイントのため、同一friend×同一ポイントの再訪は日次で
+    // 重複記録しない(リプレイによるイベント水増しの抑止。ファネル集計は
+    // DISTINCT friend_id なので影響しないが、イベント件数系の集計を守る)
+    const dup = await db
+      .prepare(
+        `SELECT id FROM conversion_events
+         WHERE conversion_point_id = ? AND friend_id = ?
+           AND created_at >= strftime('%Y-%m-%dT00:00:00', 'now', '+9 hours')
+         LIMIT 1`,
+      )
+      .bind(conversionPointId, friendId)
+      .first<{ id: string }>();
+    if (dup) {
+      return c.json({ success: true, data: { id: dup.id, deduplicated: true } });
+    }
+
     // Validate conversion point exists and is lp_visit only
-    const point = await getConversionPointById(db, body.conversionPointId);
+    const point = await getConversionPointById(db, conversionPointId);
     if (!point) {
       return c.json({ success: false, error: 'Conversion point not found' }, 400);
     }
@@ -298,15 +321,15 @@ conversions.post('/api/conversions/public-track', async (c) => {
     // Validate friend exists and is following
     const friend = await db
       .prepare('SELECT id FROM friends WHERE id = ? AND is_following = 1')
-      .bind(body.friendId)
+      .bind(friendId)
       .first<{ id: string }>();
     if (!friend) {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
     const event = await trackConversion(db, {
-      conversionPointId: body.conversionPointId,
-      friendId: body.friendId,
+      conversionPointId: conversionPointId,
+      friendId: friendId,
     });
 
     return c.json({

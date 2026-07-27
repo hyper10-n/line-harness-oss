@@ -29,6 +29,17 @@ import { notifyAffiliateFriendAdd } from '../services/affiliate-notifier.js';
 import { safeRedirectTarget } from '../lib/safe-redirect.js';
 import type { Env } from '../index.js';
 
+
+// OAuth state の base64 化。btoa は Latin-1 前提で utm_content 等に日本語が
+// 入ると InvalidCharacterError で /auth/line ごと落ちるため UTF-8 で変換する。
+// decode は旧形式(ASCII のみの btoa)とバイト列互換
+function encodeState(state: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(state)));
+}
+function decodeState(encoded: string): string {
+  return new TextDecoder().decode(Uint8Array.from(atob(encoded), (ch) => ch.charCodeAt(0)));
+}
+
 const liffRoutes = new Hono<Env>();
 
 // Persist ig_igsid on the LINE friend and notify IG Harness.
@@ -400,7 +411,7 @@ liffRoutes.get('/auth/line', async (c) => {
   // Without these, the form falls back to the gateId baked into the form's
   // onSubmitWebhookUrl (which is stale when a form is reused across campaigns).
   const state = JSON.stringify({ ref, redirect, form: formId, gate: gateParam, xh: xhParam2, gclid, fbclid, twclid, ttclid, utmSource, utmMedium, utmCampaign, utmContent, utmTerm, account: accountParam || poolAccount, uid: uidParam, ig: igParam, iga: igaParam, igan: iganParam });
-  const encodedState = btoa(state);
+  const encodedState = encodeState(state);
   const loginUrl = new URL('https://access.line.me/oauth2/v2.1/authorize');
   loginUrl.searchParams.set('response_type', 'code');
   loginUrl.searchParams.set('client_id', channelId);
@@ -425,6 +436,15 @@ liffRoutes.get('/auth/line', async (c) => {
   if (igParam) qrParams.set('ig', igParam);
   if (igaParam) qrParams.set('iga', igaParam);
   if (iganParam) qrParams.set('igan', iganParam);
+  if (gclid) qrParams.set('gclid', gclid);
+  if (fbclid) qrParams.set('fbclid', fbclid);
+  if (twclid) qrParams.set('twclid', twclid);
+  if (ttclid) qrParams.set('ttclid', ttclid);
+  if (utmSource) qrParams.set('utm_source', utmSource);
+  if (utmMedium) qrParams.set('utm_medium', utmMedium);
+  if (utmCampaign) qrParams.set('utm_campaign', utmCampaign);
+  if (utmContent) qrParams.set('utm_content', utmContent);
+  if (utmTerm) qrParams.set('utm_term', utmTerm);
   const qrUrl = qrParams.toString() ? `${liffUrl}?${qrParams.toString()}` : liffUrl;
 
   // Mobile: route through /r/:ref so users get the OS-aware landing page
@@ -561,7 +581,7 @@ liffRoutes.get('/auth/oauth', async (c) => {
     account: accountParam || poolAccount, uid: uidParam, ig: igParam,
     iga: igaParam, igan: iganParam,
   });
-  const encodedState = btoa(state);
+  const encodedState = encodeState(state);
   const loginUrl = new URL('https://access.line.me/oauth2/v2.1/authorize');
   loginUrl.searchParams.set('response_type', 'code');
   loginUrl.searchParams.set('client_id', channelId);
@@ -604,7 +624,7 @@ liffRoutes.get('/auth/callback', async (c) => {
   let igaParam = '';
   let iganParam = '';
   try {
-    const parsed = JSON.parse(atob(stateParam));
+    const parsed = JSON.parse(decodeState(stateParam));
     ref = parsed.ref || '';
     redirect = parsed.redirect || '';
     formId = parsed.form || '';
@@ -1863,11 +1883,13 @@ liffRoutes.get('/api/analytics/funnel', async (c) => {
     // to is exclusive: "2026-03-31" means < 2026-04-01
     let toJst: string | null = null;
     if (to) {
-      const toDate = new Date(`${to}T00:00:00+09:00`);
-      toDate.setDate(toDate.getDate() + 1);
-      const y = toDate.getFullYear();
-      const m = String(toDate.getMonth() + 1).padStart(2, '0');
-      const d = String(toDate.getDate()).padStart(2, '0');
+      // UTC実行環境で getDate/setDate を使うとJSTの日界がずれて終了日が
+      // 丸ごと除外されるため、日付部分だけをカレンダー計算する
+      const [ty, tm, td] = to.split('-').map(Number);
+      const next = new Date(Date.UTC(ty, tm - 1, td + 1));
+      const y = next.getUTCFullYear();
+      const m = String(next.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(next.getUTCDate()).padStart(2, '0');
       toJst = `${y}-${m}-${d}T00:00:00.000+09:00`;
     }
 
@@ -1981,11 +2003,13 @@ liffRoutes.get('/api/analytics/funnel/:refCode/creatives', async (c) => {
     const fromJst = from ? `${from}T00:00:00.000+09:00` : null;
     let toJst: string | null = null;
     if (to) {
-      const toDate = new Date(`${to}T00:00:00+09:00`);
-      toDate.setDate(toDate.getDate() + 1);
-      const y = toDate.getFullYear();
-      const m = String(toDate.getMonth() + 1).padStart(2, '0');
-      const d = String(toDate.getDate()).padStart(2, '0');
+      // UTC実行環境で getDate/setDate を使うとJSTの日界がずれて終了日が
+      // 丸ごと除外されるため、日付部分だけをカレンダー計算する
+      const [ty, tm, td] = to.split('-').map(Number);
+      const next = new Date(Date.UTC(ty, tm - 1, td + 1));
+      const y = next.getUTCFullYear();
+      const m = String(next.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(next.getUTCDate()).padStart(2, '0');
       toJst = `${y}-${m}-${d}T00:00:00.000+09:00`;
     }
 
