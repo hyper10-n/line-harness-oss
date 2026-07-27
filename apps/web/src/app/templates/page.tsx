@@ -120,6 +120,15 @@ export default function TemplatesPage() {
           setFormError('Flex Message はルートが "bubble" または "carousel" の JSON である必要があります')
           return
         }
+        if (
+          parsed.type === 'carousel' &&
+          (!Array.isArray(parsed.contents) ||
+            parsed.contents.length === 0 ||
+            parsed.contents.some((b: { type?: string } | null) => b?.type !== 'bubble'))
+        ) {
+          setFormError('carousel の contents は bubble の配列である必要があります')
+          return
+        }
       } catch {
         setFormError('Flex Message の JSON が不正です')
         return
