@@ -128,9 +128,8 @@ async function relayToTargets(
         signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
       });
       if (!res.ok) {
-        console.error(
-          `[relay] ${target.name} returned ${res.status}: ${await res.text().catch(() => '(no body)')}`
-        );
+        // 本文はログしない（宛先障害時に巨大な本文でメモリ・ログ量が膨らむため）
+        console.error(`[relay] ${target.name} returned ${res.status}`);
       }
       return { name: target.name, status: res.status };
     })
