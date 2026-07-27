@@ -39,8 +39,30 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
-      # vite build が dist/client (ASSETS binding の配信元) を生成する
+      # _migrations 記帳式ランナー(upstream deploy-cloudflare-worker.yml から移植)。
+      # 初回は packages/db/prod-sync-seed-migrations.sql のシードが前提(PR のカットオーバー手順参照)
+      - name: Run pending D1 migrations
+        run: |
+          d1() { npx wrangler d1 execute line-crm -c apps/worker/wrangler.toml --env production --remote "$@"; }
+          d1 --command "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+          for f in $(ls packages/db/migrations/*.sql | sort); do
+            name=$(basename "$f")
+            applied=$(d1 --command "SELECT name FROM _migrations WHERE name = '${name}'" --json \
+              | node -e "const d=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));console.log(d[0]?.results?.length||0)")
+            if [ "$applied" = "0" ]; then
+              echo "Applying: $name"
+              d1 --file="$f"
+              d1 --command "INSERT INTO _migrations (name, applied_at) VALUES ('${name}', datetime('now'))"
+            else
+              echo "Skipped: $name"
+            fi
+          done
+      # vite build が dist/client (ASSETS binding の配信元) を生成する。VITE_* はLIFFアセット用
       - run: pnpm --filter worker build
+        env:
+          VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
+          VITE_BOT_BASIC_ID: ${{ vars.VITE_BOT_BASIC_ID }}
+          VITE_CALENDAR_CONNECTION_ID: ${{ vars.VITE_CALENDAR_CONNECTION_ID }}
       - run: npx wrangler deploy --env production
         working-directory: apps/worker
 
