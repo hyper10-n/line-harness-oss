@@ -1,0 +1,15 @@
+# workers.dev の第二の公開入口を作らない（入口は wh.magical-pass.com のみ）
+name = "line-webhook-relay"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "wh.magical-pass.com/*", zone_name = "magical-pass.com" }
+]
+
+# Set secrets via:
+#   wrangler secret put LINE_CHANNEL_SECRET
+#   wrangler secret put LSTEP_WEBHOOK_URL
+#   wrangler secret put LINE_HARNESS_WEBHOOK_URL
+#   wrangler secret put MAGITAKU_WEBHOOK_URL
