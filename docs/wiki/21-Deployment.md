@@ -47,8 +47,8 @@ pnpm install
 # パッケージビルド
 pnpm -r build
 
-# ローカル D1 データベース作成 + マイグレーション
-pnpm db:migrate:local
+# ローカル D1 データベース作成 + スキーマ適用
+pnpm db:bootstrap:local
 ```
 
 ### Worker 開発サーバー
@@ -227,16 +227,19 @@ https://line-harness.your-account.workers.dev
 
 ### リモート (本番)
 
+本番 D1 への適用は CI/CD が行う（main への push で deploy.yml が `packages/db/migrations/*.sql` を `_migrations` 台帳方式で適用）。手動では適用しない。
+
+新規環境の初期構築のみ、次で全テーブルを作成できる:
+
 ```bash
-pnpm db:migrate
-# => wrangler d1 execute your-database --file=packages/db/schema.sql
+npx wrangler d1 execute your-database --file=packages/db/schema.sql --remote
 ```
 
 ### ローカル
 
 ```bash
-pnpm db:migrate:local
-# => wrangler d1 execute your-database --file=packages/db/schema.sql --local
+pnpm db:bootstrap:local
+# => wrangler d1 execute line-harness --file=packages/db/bootstrap.sql --local
 ```
 
 スキーマは `CREATE TABLE IF NOT EXISTS` を使用しているため、冪等に実行可能。既存テーブルはスキップされる。

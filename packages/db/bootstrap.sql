@@ -137,8 +137,9 @@ CREATE TABLE automations (
   is_active   INTEGER NOT NULL DEFAULT 1,
   priority    INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-, line_account_id TEXT);
+  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  line_account_id TEXT -- migration 008
+);
 
 CREATE TABLE booking_idempotency_keys (
   key              TEXT PRIMARY KEY,
@@ -250,8 +251,9 @@ CREATE TABLE chats (
   notes         TEXT,
   last_message_at TEXT,
   created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-, line_account_id TEXT);
+  updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  line_account_id TEXT -- migration 008
+);
 
 CREATE TABLE conversion_events (
   id                   TEXT PRIMARY KEY,
@@ -276,55 +278,60 @@ CREATE TABLE conversion_points (
 );
 
 CREATE TABLE entry_routes (
-  id          TEXT PRIMARY KEY,
-  ref_code    TEXT UNIQUE NOT NULL,
-  name        TEXT NOT NULL,
-  tag_id      TEXT REFERENCES tags (id) ON DELETE SET NULL,
-  scenario_id TEXT REFERENCES scenarios (id) ON DELETE SET NULL,
+  id           TEXT PRIMARY KEY,
+  ref_code     TEXT UNIQUE NOT NULL,
+  name         TEXT NOT NULL,
+  tag_id       TEXT REFERENCES tags (id) ON DELETE SET NULL,
+  scenario_id  TEXT REFERENCES scenarios (id) ON DELETE SET NULL,
   redirect_url TEXT,
-  is_active   INTEGER NOT NULL DEFAULT 1,
-  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
-, pool_id TEXT REFERENCES traffic_pools (id) ON DELETE SET NULL, intro_template_id TEXT REFERENCES message_templates (id) ON DELETE SET NULL, run_account_friend_add_scenarios INTEGER NOT NULL DEFAULT 1);
+  is_active    INTEGER NOT NULL DEFAULT 1,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  -- migration 038
+  pool_id                          TEXT REFERENCES traffic_pools (id) ON DELETE SET NULL,
+  intro_template_id                TEXT REFERENCES message_templates (id) ON DELETE SET NULL,
+  run_account_friend_add_scenarios INTEGER NOT NULL DEFAULT 1
+);
 
 CREATE TABLE event_booking_idempotency_keys (
-  key              TEXT PRIMARY KEY,
-  line_account_id  TEXT NOT NULL,
-  friend_id        TEXT NOT NULL,
-  response_status  INTEGER NOT NULL,
-  response_body    TEXT NOT NULL,
-  created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  expires_at       TEXT NOT NULL
+  key             TEXT PRIMARY KEY,
+  line_account_id TEXT NOT NULL,
+  friend_id       TEXT NOT NULL,
+  response_status INTEGER NOT NULL,
+  response_body   TEXT NOT NULL,
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  expires_at      TEXT NOT NULL
 );
 
 CREATE TABLE event_booking_reminders (
-  id            TEXT PRIMARY KEY,
-  booking_id    TEXT NOT NULL,
-  kind          TEXT NOT NULL CHECK (kind IN ('day_before','hours_before')),
-  scheduled_at  TEXT NOT NULL,
-  sent_at       TEXT,
-  status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','failed_permanent','cancelled')),
-  retry_count   INTEGER NOT NULL DEFAULT 0,
-  last_error    TEXT,
+  id           TEXT PRIMARY KEY,
+  booking_id   TEXT NOT NULL,
+  kind         TEXT NOT NULL CHECK (kind IN ('day_before','hours_before')),
+  scheduled_at TEXT NOT NULL,
+  sent_at      TEXT,
+  status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','failed_permanent','cancelled')),
+  retry_count  INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT,
   FOREIGN KEY (booking_id) REFERENCES event_bookings(id)
 );
 
 CREATE TABLE event_bookings (
-  id                    TEXT PRIMARY KEY,
-  line_account_id       TEXT NOT NULL,
-  event_id              TEXT NOT NULL,
-  slot_id               TEXT NOT NULL,
-  friend_id             TEXT NOT NULL,
-  status                TEXT NOT NULL CHECK (status IN ('requested','confirmed','rejected','cancelled','expired','no_show','attended')),
-  customer_note         TEXT,
-  internal_note         TEXT,
-  requested_at          TEXT NOT NULL,
-  decided_at            TEXT,
-  decided_by_staff_id   TEXT,
-  cancelled_at          TEXT,
-  cancelled_by          TEXT CHECK (cancelled_by IN ('friend','admin','system')),
-  created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')), identity_key TEXT,
+  id                  TEXT PRIMARY KEY,
+  line_account_id     TEXT NOT NULL,
+  event_id            TEXT NOT NULL,
+  slot_id             TEXT NOT NULL,
+  friend_id           TEXT NOT NULL,
+  status              TEXT NOT NULL CHECK (status IN ('requested','confirmed','rejected','cancelled','expired','no_show','attended')),
+  customer_note       TEXT,
+  internal_note       TEXT,
+  requested_at        TEXT NOT NULL,
+  decided_at          TEXT,
+  decided_by_staff_id TEXT,
+  cancelled_at        TEXT,
+  cancelled_by        TEXT CHECK (cancelled_by IN ('friend','admin','system')),
+  created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  identity_key        TEXT, -- migration 040
   FOREIGN KEY (line_account_id) REFERENCES line_accounts(id),
   FOREIGN KEY (event_id) REFERENCES events(id),
   FOREIGN KEY (slot_id) REFERENCES event_slots(id),
@@ -364,43 +371,59 @@ CREATE TABLE events (
   sort_order                    INTEGER NOT NULL DEFAULT 0,
   deleted_at                    TEXT,
   created_at                    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at                    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')), target_type TEXT NOT NULL DEFAULT 'single'
-  CHECK (target_type IN ('single', 'multi-account-dedup')), account_ids TEXT
-  CHECK (account_ids IS NULL OR json_valid(account_ids)), dedup_priority TEXT
-  CHECK (dedup_priority IS NULL OR json_valid(dedup_priority)), failed_account_ids TEXT
-  CHECK (failed_account_ids IS NULL OR json_valid(failed_account_ids)), confirmation_message_extra TEXT, reminder_message_extra TEXT, og_title TEXT, og_description TEXT, og_image_url TEXT,
+  updated_at                    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- migrations 040 / 041_event_custom_messages / 043
+  target_type                TEXT NOT NULL DEFAULT 'single'
+    CHECK (target_type IN ('single', 'multi-account-dedup')),
+  account_ids                TEXT CHECK (account_ids IS NULL OR json_valid(account_ids)),
+  dedup_priority             TEXT CHECK (dedup_priority IS NULL OR json_valid(dedup_priority)),
+  failed_account_ids         TEXT CHECK (failed_account_ids IS NULL OR json_valid(failed_account_ids)),
+  confirmation_message_extra TEXT,
+  reminder_message_extra     TEXT,
+  og_title                   TEXT,
+  og_description             TEXT,
+  og_image_url               TEXT,
   FOREIGN KEY (line_account_id) REFERENCES line_accounts(id)
 );
 
 CREATE TABLE form_opens (
-  id TEXT PRIMARY KEY,
-  form_id TEXT NOT NULL,
-  friend_id TEXT,
+  id          TEXT PRIMARY KEY,
+  form_id     TEXT NOT NULL,
+  friend_id   TEXT,
   friend_name TEXT,
-  opened_at TEXT NOT NULL DEFAULT (datetime('now'))
+  opened_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE form_submissions (
-  id TEXT PRIMARY KEY,
-  form_id TEXT NOT NULL REFERENCES forms (id) ON DELETE CASCADE,
-  friend_id TEXT REFERENCES friends (id) ON DELETE SET NULL,
-  data TEXT NOT NULL DEFAULT '{}',
+  id         TEXT PRIMARY KEY,
+  form_id    TEXT NOT NULL REFERENCES forms (id) ON DELETE CASCADE,
+  friend_id  TEXT REFERENCES friends (id) ON DELETE SET NULL,
+  data       TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE forms (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  description TEXT,
-  fields TEXT NOT NULL DEFAULT '[]',
-  on_submit_tag_id TEXT REFERENCES tags (id) ON DELETE SET NULL,
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  description           TEXT,
+  fields                TEXT NOT NULL DEFAULT '[]',
+  on_submit_tag_id      TEXT REFERENCES tags (id) ON DELETE SET NULL,
   on_submit_scenario_id TEXT REFERENCES scenarios (id) ON DELETE SET NULL,
-  save_to_metadata INTEGER NOT NULL DEFAULT 1,
-  is_active INTEGER NOT NULL DEFAULT 1,
-  submit_count INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-, on_submit_message_type TEXT CHECK (on_submit_message_type IN ('text', 'flex')) DEFAULT NULL, on_submit_message_content TEXT DEFAULT NULL, on_submit_webhook_url TEXT, on_submit_webhook_headers TEXT, on_submit_webhook_fail_message TEXT, og_title TEXT, og_description TEXT, og_image_url TEXT);
+  save_to_metadata      INTEGER NOT NULL DEFAULT 1,
+  is_active             INTEGER NOT NULL DEFAULT 1,
+  submit_count          INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  -- migrations 014 / 017 / 044
+  on_submit_message_type         TEXT CHECK (on_submit_message_type IN ('text', 'flex')) DEFAULT NULL,
+  on_submit_message_content      TEXT DEFAULT NULL,
+  on_submit_webhook_url          TEXT,
+  on_submit_webhook_headers      TEXT,
+  on_submit_webhook_fail_message TEXT,
+  og_title                       TEXT,
+  og_description                 TEXT,
+  og_image_url                   TEXT
+);
 
 CREATE TABLE friend_reminder_deliveries (
   id                TEXT PRIMARY KEY,
@@ -460,8 +483,14 @@ CREATE TABLE friends (
   last_ref_code    TEXT,
   last_ref_at      TEXT,
   created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-, ref_code TEXT, metadata TEXT NOT NULL DEFAULT '{}', line_account_id TEXT REFERENCES line_accounts(id), first_tracked_link_id TEXT REFERENCES tracked_links (id) ON DELETE SET NULL);
+  updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- migration 003 / 004 / 008 / 022: added after the original release. Column order
+  -- must stay ALTER-append order so it matches production.
+  ref_code              TEXT,
+  metadata              TEXT NOT NULL DEFAULT '{}',
+  line_account_id       TEXT REFERENCES line_accounts(id),
+  first_tracked_link_id TEXT REFERENCES tracked_links (id) ON DELETE SET NULL
+);
 
 CREATE TABLE google_calendar_connections (
   id            TEXT PRIMARY KEY,
@@ -499,14 +528,19 @@ CREATE TABLE line_accounts (
   og_default_image_url   TEXT,
   og_default_description TEXT,
   created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-, login_channel_id TEXT, login_channel_secret TEXT, liff_id TEXT, token_expires_at TEXT);
+  updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- migration 008: LINE Login credentials / LIFF, 009: token expiry
+  login_channel_id       TEXT,
+  login_channel_secret   TEXT,
+  liff_id                TEXT,
+  token_expires_at       TEXT
+);
 
 CREATE TABLE link_clicks (
-  id TEXT PRIMARY KEY,
+  id              TEXT PRIMARY KEY,
   tracked_link_id TEXT NOT NULL REFERENCES tracked_links (id) ON DELETE CASCADE,
-  friend_id TEXT REFERENCES friends (id) ON DELETE SET NULL,
-  clicked_at TEXT NOT NULL DEFAULT (datetime('now'))
+  friend_id       TEXT REFERENCES friends (id) ON DELETE SET NULL,
+  clicked_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE menus (
@@ -606,13 +640,25 @@ CREATE TABLE pool_accounts (
 );
 
 CREATE TABLE ref_tracking (
-  id              TEXT PRIMARY KEY,
-  ref_code        TEXT NOT NULL,
-  friend_id       TEXT REFERENCES friends (id) ON DELETE CASCADE,
-  entry_route_id  TEXT REFERENCES entry_routes (id) ON DELETE SET NULL,
-  source_url      TEXT,
-  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-, fbclid TEXT, gclid TEXT, twclid TEXT, ttclid TEXT, utm_source TEXT, utm_medium TEXT, utm_campaign TEXT, user_agent TEXT, ip_address TEXT, utm_content TEXT, utm_term TEXT);
+  id             TEXT PRIMARY KEY,
+  ref_code       TEXT NOT NULL,
+  friend_id      TEXT REFERENCES friends (id) ON DELETE CASCADE,
+  entry_route_id TEXT REFERENCES entry_routes (id) ON DELETE SET NULL,
+  source_url     TEXT,
+  created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  fbclid         TEXT,
+  gclid          TEXT,
+  twclid         TEXT,
+  ttclid         TEXT,
+  utm_source     TEXT,
+  utm_medium     TEXT,
+  utm_campaign   TEXT,
+  user_agent     TEXT,
+  ip_address     TEXT,
+  -- migration 050
+  utm_content    TEXT,
+  utm_term       TEXT
+);
 
 CREATE TABLE reminder_steps (
   id              TEXT PRIMARY KEY,
@@ -629,8 +675,9 @@ CREATE TABLE reminders (
   description TEXT,
   is_active   INTEGER NOT NULL DEFAULT 1,
   created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-, line_account_id TEXT);
+  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  line_account_id TEXT -- migration 008
+);
 
 CREATE TABLE rich_menu_areas (
   id              TEXT PRIMARY KEY,
@@ -685,7 +732,11 @@ CREATE TABLE scenario_steps (
   delivery_time   TEXT,
   template_id     TEXT REFERENCES templates(id) ON DELETE SET NULL,
   on_reach_tag_id TEXT REFERENCES tags(id) ON DELETE SET NULL,
-  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')), condition_type TEXT, condition_value TEXT, next_step_on_false INTEGER,
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- migration 005: step branching
+  condition_type     TEXT,
+  condition_value    TEXT,
+  next_step_on_false INTEGER,
   UNIQUE (scenario_id, step_order)
 );
 
@@ -698,8 +749,9 @@ CREATE TABLE scenarios (
   is_active       INTEGER NOT NULL DEFAULT 1,
   delivery_mode   TEXT NOT NULL DEFAULT 'relative' CHECK (delivery_mode IN ('relative', 'elapsed', 'absolute_time')),
   created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-, line_account_id TEXT);
+  updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  line_account_id TEXT -- migration 008
+);
 
 CREATE TABLE scoring_rules (
   id          TEXT PRIMARY KEY,
@@ -791,41 +843,49 @@ CREATE TABLE templates (
 );
 
 CREATE TABLE tracked_links (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
   original_url TEXT NOT NULL,
-  tag_id TEXT REFERENCES tags (id) ON DELETE SET NULL,
-  scenario_id TEXT REFERENCES scenarios (id) ON DELETE SET NULL,
-  is_active INTEGER NOT NULL DEFAULT 1,
-  click_count INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-, intro_template_id TEXT REFERENCES message_templates (id) ON DELETE SET NULL, reward_template_id TEXT REFERENCES message_templates (id) ON DELETE SET NULL, og_title TEXT, og_description TEXT, og_image_url TEXT, line_account_id TEXT REFERENCES line_accounts(id) ON DELETE SET NULL, short_code TEXT);
+  tag_id       TEXT REFERENCES tags (id) ON DELETE SET NULL,
+  scenario_id  TEXT REFERENCES scenarios (id) ON DELETE SET NULL,
+  is_active    INTEGER NOT NULL DEFAULT 1,
+  click_count  INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  -- migrations 020 / 021 / 042 / 046 / 049
+  intro_template_id  TEXT REFERENCES message_templates (id) ON DELETE SET NULL,
+  reward_template_id TEXT REFERENCES message_templates (id) ON DELETE SET NULL,
+  og_title           TEXT,
+  og_description     TEXT,
+  og_image_url       TEXT,
+  line_account_id    TEXT REFERENCES line_accounts(id) ON DELETE SET NULL,
+  short_code         TEXT
+);
 
 CREATE TABLE traffic_pools (
-  id TEXT PRIMARY KEY,
-  slug TEXT UNIQUE NOT NULL,
-  name TEXT NOT NULL,
+  id                TEXT PRIMARY KEY,
+  slug              TEXT UNIQUE NOT NULL,
+  name              TEXT NOT NULL,
   active_account_id TEXT NOT NULL REFERENCES line_accounts(id),
-  is_active INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  is_active         INTEGER NOT NULL DEFAULT 1,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
 );
 
 CREATE TABLE update_history (
-  id                          TEXT PRIMARY KEY,
-  started_at                  INTEGER NOT NULL,
-  completed_at                INTEGER,
-  from_version                TEXT NOT NULL,
-  to_version                  TEXT NOT NULL,
-  status                      TEXT NOT NULL CHECK (status IN ('running','success','failed','rolled_back')),
-  snapshot_worker_url         TEXT,
-  snapshot_admin_deployment   TEXT,
-  snapshot_liff_deployment    TEXT,
-  events_jsonl                TEXT NOT NULL DEFAULT '',
-  error                       TEXT,
-  rollback_of                 TEXT REFERENCES update_history(id),
-  rollback_expires_at         INTEGER
+  id                        TEXT PRIMARY KEY,
+  started_at                INTEGER NOT NULL,
+  completed_at              INTEGER,
+  from_version              TEXT NOT NULL,
+  to_version                TEXT NOT NULL,
+  status                    TEXT NOT NULL CHECK (status IN ('running','success','failed','rolled_back')),
+  snapshot_worker_url       TEXT,
+  snapshot_admin_deployment TEXT,
+  snapshot_liff_deployment  TEXT,
+  events_jsonl              TEXT NOT NULL DEFAULT '',
+  error                     TEXT,
+  rollback_of               TEXT REFERENCES update_history(id),
+  rollback_expires_at       INTEGER
 );
 
 CREATE TABLE users (

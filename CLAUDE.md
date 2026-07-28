@@ -9,7 +9,7 @@ LINE Harness — open-source LINE Official Account CRM (alternative to L-step/Ut
 ## Tech Stack
 
 - **API/Webhook**: Cloudflare Workers + Hono (`apps/worker`)
-- **Database**: Cloudflare D1 (SQLite) — 42 tables, schema at `packages/db/schema.sql`
+- **Database**: Cloudflare D1 (SQLite) — 69 tables, schema at `packages/db/schema.sql` (`bootstrap.sql` is generated from it via `pnpm --dir packages/db generate:bootstrap`)
 - **Admin UI**: Next.js 15 App Router + Tailwind CSS v4 (`apps/web`, port 3001)
 - **LIFF**: Vite + TypeScript (`apps/liff`) — LINE in-app mini pages (forms, booking)
 - **SDK**: TypeScript SDK with ESM + CJS output via tsup (`packages/sdk`)
@@ -28,8 +28,8 @@ pnpm install                    # install all deps
 pnpm dev:worker                 # local worker at http://localhost:8787
 pnpm dev:web                    # local web at http://localhost:3001
 pnpm deploy:worker              # deploy worker to Cloudflare
-pnpm db:migrate:local           # apply schema.sql to local D1
-pnpm db:migrate                 # apply schema.sql to remote D1
+pnpm db:bootstrap:local         # apply bootstrap.sql to local D1
+# 本番 D1 の migration は CI/CD が packages/db/migrations/*.sql を _migrations 台帳方式で適用する(手動適用しない)
 
 # Per-package
 pnpm --filter worker typecheck  # typecheck worker
@@ -43,7 +43,7 @@ pnpm --filter @line-harness/sdk build       # build SDK (tsup)
 
 ### Monorepo packages (workspace references use `workspace:*`)
 
-- **`@line-crm/db`** — Raw D1 query helpers. Each file (`friends.ts`, `tags.ts`, etc.) exports functions that take a `D1Database` and return query results. No ORM. Uses `packages/db/schema.sql` as the single source of truth for table definitions. Migrations in `packages/db/migrations/`.
+- **`@line-crm/db`** — Raw D1 query helpers. Each file (`friends.ts`, `tags.ts`, etc.) exports functions that take a `D1Database` and return query results. No ORM. The production schema canon is `packages/db/migrations/` (applied by CI via the `_migrations` ledger); `packages/db/schema.sql` mirrors the resulting final shape for docs and fresh setups.
 - **`@line-crm/line-sdk`** — Thin LINE Messaging API wrapper (`LineClient`). Handles push/reply/multicast messages and webhook signature verification.
 - **`@line-crm/shared`** — Shared TypeScript interfaces (camelCase) that mirror the D1 schema (snake_case). All API responses and the web app import types from here.
 - **`@line-harness/sdk`** — Public TypeScript SDK for external consumers. Built with tsup (ESM + CJS). Tests with vitest.

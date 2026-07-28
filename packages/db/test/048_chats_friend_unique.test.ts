@@ -258,12 +258,12 @@ describe('048_chats_friend_unique.sql migration', () => {
     expect(rows).toEqual([{ id: 'c-solo', status: 'in_progress' }]);
   });
 
-  it('re-applying schema.sql to a DB with legacy duplicates repairs them instead of failing (db:migrate path)', () => {
+  it('re-applying schema.sql to a DB with legacy duplicates repairs them instead of failing (create-line-harness existing-DB path)', () => {
     insertFriend(db, 'f-reapply');
     insertChatRow(db, { id: 'c-old', friendId: 'f-reapply', status: 'resolved', createdAt: '2024-01-01T00:00:00.000+09:00', updatedAt: '2024-12-15T00:00:00.000+09:00' });
     insertChatRow(db, { id: 'c-new', friendId: 'f-reapply', status: 'unread', createdAt: '2024-12-01T00:00:00.000+09:00' });
 
-    // pnpm db:migrate は schema.sql を既存 DB へそのまま流す — UNIQUE 作成で落ちないこと
+    // create-line-harness は既存 D1 検出時に schema.sql をそのまま流す — UNIQUE 作成で落ちないこと
     execSafe(db, readFileSync(join(PKG_ROOT, 'schema.sql'), 'utf8'));
 
     const rows = db.prepare(`SELECT id, status FROM chats WHERE friend_id = 'f-reapply'`).all() as Array<{ id: string; status: string }>;

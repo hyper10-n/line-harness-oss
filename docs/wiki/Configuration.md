@@ -111,8 +111,8 @@ npx wrangler d1 create line-crm
 npx wrangler d1 execute your-database --file=packages/db/schema.sql
 
 # ローカル開発
-pnpm db:migrate:local
-# = wrangler d1 execute your-database --file=packages/db/schema.sql --local
+pnpm db:bootstrap:local
+# = wrangler d1 execute line-harness --file=packages/db/bootstrap.sql --local
 ```
 
 ### D1 ダッシュボード確認
@@ -317,6 +317,6 @@ pnpm dev:web             # 管理画面ローカル起動
 pnpm build               # 全パッケージビルド
 pnpm deploy:worker       # Workers デプロイ
 pnpm deploy:web          # 管理画面ビルド
-pnpm db:migrate          # 本番D1にスキーマ適用
-pnpm db:migrate:local    # ローカルD1にスキーマ適用
+pnpm db:bootstrap:local  # ローカルD1にスキーマ適用
+# 本番D1は CI/CD が packages/db/migrations/*.sql を _migrations 台帳方式で適用（手動適用しない）
 ```

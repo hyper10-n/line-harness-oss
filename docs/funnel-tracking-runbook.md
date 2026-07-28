@@ -61,8 +61,8 @@ database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"  # ← ここを更新
 ### 0.4 スキーマの適用
 
 ```bash
-# リモート D1 にスキーマを適用
-pnpm db:migrate
+# リモート D1 への適用は CI/CD（deploy.yml の migrations 台帳ランナー）が行う。
+# 以下は適用結果の確認のみ
 
 # 確認
 npx wrangler d1 execute line-crm \
@@ -245,8 +245,8 @@ npx wrangler d1 execute line-crm --file=packages/db/migrations/004_friend_metada
 **ローカル開発環境の場合**:
 
 ```bash
-pnpm db:migrate:local
-# schema.sql にマージ済み（タスク0a）なので一発で全テーブルが揃う
+pnpm db:bootstrap:local
+# bootstrap.sql（schema.sql から生成）で一発で全テーブルが揃う
 ```
 
 ### 1.3 schema.sql の整合性確認

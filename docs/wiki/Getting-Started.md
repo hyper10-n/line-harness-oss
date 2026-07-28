@@ -122,7 +122,7 @@ database_id = "ここに貼り付け"
 npx wrangler d1 execute your-database --file=packages/db/schema.sql
 
 # ローカルD1にスキーマ適用（開発用）
-pnpm db:migrate:local
+pnpm db:bootstrap:local
 ```
 
 ## 4. Workers シークレット設定
