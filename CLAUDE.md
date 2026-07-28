@@ -15,6 +15,12 @@ LINE Harness — open-source LINE Official Account CRM (alternative to L-step/Ut
 - **SDK**: TypeScript SDK with ESM + CJS output via tsup (`packages/sdk`)
 - **Monorepo**: pnpm workspaces (`apps/*`, `packages/*`)
 
+## Deployment Rules
+
+- **main への直接 push は禁止**。main への push は CI/CD が無条件に本番（Cloudflare Workers / Pages / D1 migration）へデプロイするため、変更は必ずブランチ + PR を作り、ユーザーの承認を得てマージする
+- PR のマージ = 本番デプロイ。マージ操作はユーザーの明示承認後に行う（docs のみの変更も同様）
+- コミット前レビューゲート（codex-code-reviewer / claude-code-reviewer）→ PR 作成 → 承認待ち → マージ、の順を守る
+
 ## Common Commands
 
 ```bash

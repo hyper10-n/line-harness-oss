@@ -36,13 +36,13 @@ function parseCookieHeader(cookieHeader: string | undefined): Record<string, str
   return cookies;
 }
 
-function bearerToken(c: Context<Env>): string | null {
+export function bearerToken(c: Context<Env>): string | null {
   const authHeader = c.req.header('Authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   return authHeader.slice('Bearer '.length);
 }
 
-function cookieToken(c: Context<Env>): string | null {
+export function cookieToken(c: Context<Env>): string | null {
   return parseCookieHeader(c.req.header('Cookie'))[ADMIN_AUTH_COOKIE] || null;
 }
 
@@ -128,6 +128,22 @@ export async function authenticateApiToken(
   return null;
 }
 
+/**
+ * Bearer ヘッダまたはセッション cookie から呼び出し元の staff を解決する。
+ * authMiddleware と、公開パスで任意認証を行うルート (GET /api/forms/:id 等) で
+ * 共有し、トークン抽出と認証判定の実装が分岐しないようにする
+ */
+export async function resolveStaffAuth(c: Context<Env>): Promise<{
+  staff: AuthenticatedStaff | null;
+  bearer: string | null;
+  cookie: string | null;
+}> {
+  const bearer = bearerToken(c);
+  const cookie = cookieToken(c);
+  const staff = await authenticateApiToken(c, bearer ?? cookie);
+  return { staff, bearer, cookie };
+}
+
 export async function authMiddleware(c: Context<Env>, next: Next): Promise<Response | void> {
   // Skip auth for the LINE webhook endpoint — it uses signature verification instead
   // Skip auth for OpenAPI docs — public documentation
@@ -177,7 +193,9 @@ export async function authMiddleware(c: Context<Env>, next: Next): Promise<Respo
     path.match(/^\/api\/forms\/[^/]+\/submit$/) ||
     path.match(/^\/api\/forms\/[^/]+\/opened$/) ||
     path.match(/^\/api\/forms\/[^/]+\/partial$/) ||
-    path.match(/^\/api\/forms\/[^/]+$/) || // GET form definition (public for LIFF)
+    // フォーム定義の公開取得 (LIFF 用)。パスだけで skip すると同一パスの
+    // PUT (書き換え) / DELETE (削除) まで無認証で通ってしまうため GET に限定する
+    ((c.req.method === 'GET' || c.req.method === 'HEAD') && /^\/api\/forms\/[^/]+$/.test(path)) ||
     path === '/api/meet-callback' || // Meet Harness completion callback
     path === '/api/qr' || // Public QR proxy — used by desktop landing pages
     path === '/api/health' // Liveness probe (update CLI / self-update verify)
@@ -185,11 +203,7 @@ export async function authMiddleware(c: Context<Env>, next: Next): Promise<Respo
     return next();
   }
 
-  const bearer = bearerToken(c);
-  const cookie = cookieToken(c);
-  const token = bearer ?? cookie;
-
-  const staff = await authenticateApiToken(c, token);
+  const { staff, bearer, cookie } = await resolveStaffAuth(c);
   if (!staff) {
     return c.json({ success: false, error: 'Unauthorized' }, 401);
   }

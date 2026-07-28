@@ -39,10 +39,10 @@ interface FormDef {
   description: string | null;
   fields: FormField[];
   isActive: boolean;
-  hideProfile?: boolean;
   onSubmitWebhookUrl?: string | null;
   onSubmitWebhookHeaders?: string | null;
   onSubmitWebhookFailMessage?: string | null;
+  onSubmitMessageContent?: string | null;
   ogTitle?: string | null;
 }
 
@@ -375,7 +375,7 @@ function render(): void {
 
   injectStyles();
   const app = getApp();
-  const profileHtml = (formDef.hideProfile || !profile?.pictureUrl)
+  const profileHtml = !profile?.pictureUrl
     ? ''
     : `<div class="form-profile">
         <img src="${profile.pictureUrl}" alt="" />

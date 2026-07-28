@@ -13,6 +13,7 @@ import {
 import { getFriendByLineUserId, getFriendById } from '@line-crm/db';
 import { enrollFriendInScenario } from '@line-crm/db';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
+import { resolveStaffAuth } from '../middleware/auth.js';
 import type {
   Form as DbForm,
   FormSubmission as DbFormSubmission,
@@ -48,6 +49,65 @@ function serializeForm(
     updatedAt: row.updated_at,
     lastSubmittedAt: extra?.lastSubmittedAt ?? null,
     usedByAccounts: extra?.usedByAccounts ?? [],
+  };
+}
+
+// 公開 GET (/api/forms/:id、LIFF が無認証で取得) 用の絞った形。
+// webhook 設定は 2 系統で秘匿要件が正反対になる:
+//  - GAS 等の一般 webhook: URL のパスが実質の認証情報 (deploy id)、ヘッダは
+//    API キー → origin に落とし、ヘッダは返さない
+//  - X Harness engagement gate: クライアントが URL パスから gate ID を抽出し
+//    ブラウザから直接 fetch する既存設計のため、URL とヘッダをそのまま返す
+//    (この 2 値は設計上ブラウザに渡る前提の情報。サーバ経由のプロキシ化と
+//    _skipWebhook のサーバ側検証は別課題として扱う)
+// 認証済み呼び出しにはハンドラ側で serializeForm (全フィールド) が返る
+const ENGAGEMENT_GATE_PATH = /\/engagement-gates\/[^/]+\/verify/;
+
+// gate 判定はパス一致だけだと偽装できる (別ホストの URL に
+// /engagement-gates/../verify を含めるだけでヘッダが公開される) ため、
+// 設定済みの X_HARNESS_URL と origin が完全一致する場合のみ gate 扱いにする。
+// hostname 比較ではスキーム違い (http://) やポート違い (:8443) が素通りする。
+// X_HARNESS_URL 未設定の環境では gate 機能自体が構成されていないので常に false
+function isEngagementGateUrl(rawUrl: string | null, xHarnessUrl?: string): boolean {
+  if (!rawUrl || !xHarnessUrl) return false;
+  if (!ENGAGEMENT_GATE_PATH.test(rawUrl)) return false;
+  try {
+    return new URL(rawUrl).origin === new URL(xHarnessUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+function serializePublicForm(row: DbForm, xHarnessUrl?: string) {
+  const rawUrl = row.on_submit_webhook_url;
+  const isGate = isEngagementGateUrl(rawUrl, xHarnessUrl);
+  let webhookUrl: string | null = null;
+  if (rawUrl) {
+    if (isGate) {
+      webhookUrl = rawUrl;
+    } else {
+      try {
+        webhookUrl = new URL(rawUrl).origin;
+      } catch {
+        webhookUrl = null;
+      }
+    }
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    fields: JSON.parse(row.fields || '[]') as unknown[],
+    isActive: Boolean(row.is_active),
+    ogTitle: row.og_title,
+    ogDescription: row.og_description,
+    ogImageUrl: row.og_image_url,
+    onSubmitMessageContent: row.on_submit_message_content,
+    onSubmitWebhookUrl: webhookUrl,
+    onSubmitWebhookFailMessage: row.on_submit_webhook_fail_message,
+    ...(isGate && row.on_submit_webhook_headers
+      ? { onSubmitWebhookHeaders: row.on_submit_webhook_headers }
+      : {}),
   };
 }
 
@@ -89,7 +149,14 @@ forms.get('/api/forms/:id', async (c) => {
     if (!form) {
       return c.json({ success: false, error: 'Form not found' }, 404);
     }
-    return c.json({ success: true, data: serializeForm(form) });
+    // authMiddleware はこのパスの GET をスキップするため、資格情報があれば
+    // ここで任意検証する。認証済み (SDK / MCP / 管理画面) は全フィールド、
+    // 無認証 (LIFF 公開取得) は絞った形を返す
+    const { staff } = await resolveStaffAuth(c);
+    return c.json({
+      success: true,
+      data: staff ? serializeForm(form) : serializePublicForm(form, c.env.X_HARNESS_URL),
+    });
   } catch (err) {
     console.error('GET /api/forms/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
@@ -116,12 +183,12 @@ forms.post('/api/forms', async (c) => {
       ogImageUrl?: string | null;
     }>();
 
-    if (!body.name) {
+    if (!body.name?.trim()) {
       return c.json({ success: false, error: 'name is required' }, 400);
     }
 
     const form = await createForm(c.env.DB, {
-      name: body.name,
+      name: body.name.trim(),
       description: body.description ?? null,
       fields: JSON.stringify(body.fields ?? []),
       onSubmitTagId: body.onSubmitTagId ?? null,
@@ -166,9 +233,14 @@ forms.put('/api/forms/:id', async (c) => {
       ogImageUrl?: string | null;
     }>();
 
+    // POST と同じ必須制約を更新にも課す (空名はタブタイトル等の表示が壊れる)
+    if (body.name !== undefined && !body.name.trim()) {
+      return c.json({ success: false, error: 'name must not be empty' }, 400);
+    }
+
     // Only include fields that were explicitly sent (avoid undefined → null conversion)
     const updates: Record<string, unknown> = {};
-    if (body.name !== undefined) updates.name = body.name;
+    if (body.name !== undefined) updates.name = body.name.trim();
     if (body.description !== undefined) updates.description = body.description;
     if (body.fields !== undefined) updates.fields = JSON.stringify(body.fields);
     if (body.onSubmitTagId !== undefined) updates.onSubmitTagId = body.onSubmitTagId;

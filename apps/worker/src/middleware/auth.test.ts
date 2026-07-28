@@ -273,3 +273,45 @@ describe('CORS allowed / blocked origins', () => {
     expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
 });
+
+// フォーム定義パス (/api/forms/:id) の認証スキップは GET 限定であること。
+// パスのみの skip だと PUT/DELETE が無認証で通る (2026-07-28 の脆弱性修正)
+describe('forms definition path skips auth for GET only', () => {
+  function formsApp() {
+    const a = new Hono<Env>();
+    a.use('*', authMiddleware);
+    a.get('/api/forms/:id', (c) => c.json({ success: true, data: 'get' }));
+    a.put('/api/forms/:id', (c) => c.json({ success: true, data: 'put' }));
+    a.delete('/api/forms/:id', (c) => c.json({ success: true, data: 'delete' }));
+    a.get('/api/forms/:id/submissions', (c) => c.json({ success: true, data: 'submissions' }));
+    return a;
+  }
+
+  test('GET without token passes (public form definition for LIFF)', async () => {
+    const res = await formsApp().request('/api/forms/form-1', {}, env());
+    expect(res.status).toBe(200);
+  });
+
+  test('PUT without token is rejected with 401', async () => {
+    const res = await formsApp().request('/api/forms/form-1', { method: 'PUT' }, env());
+    expect(res.status).toBe(401);
+  });
+
+  test('DELETE without token is rejected with 401', async () => {
+    const res = await formsApp().request('/api/forms/form-1', { method: 'DELETE' }, env());
+    expect(res.status).toBe(401);
+  });
+
+  test('PUT with valid Bearer key passes', async () => {
+    const res = await formsApp().request('/api/forms/form-1', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer env-key' },
+    }, env());
+    expect(res.status).toBe(200);
+  });
+
+  test('GET /api/forms/:id/submissions without token stays 401', async () => {
+    const res = await formsApp().request('/api/forms/form-1/submissions', {}, env());
+    expect(res.status).toBe(401);
+  });
+});
