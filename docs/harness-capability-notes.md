@@ -147,8 +147,23 @@ stdio transport で動くため Claude Code と Claude Desktop のどちらか�
 Claude Code から REST API で実際に 1 本作成した。
 
 - フォーム ID: `98de8967-d85d-429b-9fb3-a948273c740f`（【デモ】家庭学習についてのアンケート、5 問）
-- 公開 URL 形式: `https://liff.line.me/{VITE_LIFF_ID}?formId={フォームID}`（LIFF ID は GitHub repo variables の `VITE_LIFF_ID`）
+- 公開 URL 形式: `https://liff.line.me/{VITE_LIFF_ID}?page=form&id={フォームID}`（LIFF ID は GitHub repo variables の `VITE_LIFF_ID`）
+- 注意: docs/wiki/11-Forms-and-LIFF.md にある `?formId=` 形式は古い。`page` パラメータ無しの URL は友だち追加フロー（`linkAndAddFlow`、`apps/worker/src/client/main.ts:600`）に落ちて「LIFF not initialized or id_token not available」エラーになる（実地で踏んだ）
 - 不要になったら `DELETE /api/forms/:id` で削除できる
+
+### LIFF トポロジの実態と、フォーム表示に必要な追加設定（2026-07-28 判明）
+
+このフォークの本番 LIFF は実質 1 本しかない。
+
+- LIFF `2009591295-rjyKeZFV` のエンドポイントは `https://liff.magical-pass.com`（React アプリ）。担当は友だち追加ランディング、予約、イベント、アフィリエイト。/r/:ref の QR もこの LIFF を使っている（実測）
+- upstream 式のフォーム表示クライアント（`apps/worker/src/client/form.ts`、mk.magical-pass.com がサーブ）を向いた LIFF は**存在しない**。そのためフォームは現状表示手段が無い
+
+解決策: **フォーム専用 LIFF を 1 本追加**する（既存ファネルに無影響）。
+→ **実施済み（2026-07-28）**: LINE Login チャネル「株式会社MagicAl Pass」（ID 2009591295）に LIFF アプリ **MP_Harness_form（`2009591295-SktTgUDP`）** を作成した。サイズ Full、エンドポイント `https://mk.magical-pass.com/?liffId=2009591295-SktTgUDP`、scope は openid + profile、友だち追加オプション Off。
+
+- フォーム URL 形式: `https://liff.line.me/2009591295-SktTgUDP?page=form&id={フォームID}`
+- クライアントは `?liffId=` を最優先で読む（`main.ts:37` detectLiffId）ため、ビルド焼き込みの VITE_LIFF_ID（旧 LIFF）を変えずに共存できる
+- `line_accounts.liff_id` と `LIFF_URL` secret は**変更しない**こと。/r/:ref ランディングと send-form-link の解決に使われており、変更すると広告ファネルの向き先が変わる（send-form-link にフォーム用 LIFF を使わせたい場合は、この制約を踏まえた設計変更が別途必要）
 
 ### 注意: 送信ガードはサーバー側に無い
 
