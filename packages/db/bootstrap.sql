@@ -537,7 +537,7 @@ CREATE TABLE message_templates (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE messages_log (
+CREATE TABLE "messages_log" (
   id               TEXT PRIMARY KEY,
   friend_id        TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
   direction        TEXT NOT NULL CHECK (direction IN ('incoming', 'outgoing')),
@@ -612,7 +612,7 @@ CREATE TABLE ref_tracking (
   entry_route_id  TEXT REFERENCES entry_routes (id) ON DELETE SET NULL,
   source_url      TEXT,
   created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-, fbclid TEXT, gclid TEXT, twclid TEXT, ttclid TEXT, utm_source TEXT, utm_medium TEXT, utm_campaign TEXT, utm_content TEXT, utm_term TEXT, user_agent TEXT, ip_address TEXT);
+, fbclid TEXT, gclid TEXT, twclid TEXT, ttclid TEXT, utm_source TEXT, utm_medium TEXT, utm_campaign TEXT, user_agent TEXT, ip_address TEXT, utm_content TEXT, utm_term TEXT);
 
 CREATE TABLE reminder_steps (
   id              TEXT PRIMARY KEY,
