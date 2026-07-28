@@ -43,6 +43,7 @@ interface FormDef {
   onSubmitWebhookUrl?: string | null;
   onSubmitWebhookHeaders?: string | null;
   onSubmitWebhookFailMessage?: string | null;
+  ogTitle?: string | null;
 }
 
 interface XFollowerSuggestion {
@@ -1226,6 +1227,12 @@ export async function initForm(formId: string | null): Promise<void> {
     }
 
     state.formDef = json.data;
+
+    // og-resolver.ts のタイトルラダーと優先順を揃える。空白のみの og_title を
+    // 採用するとタブ題名と OG プレビュー題名が食い違うため trim で判定し、
+    // どちらも空なら index.html の静的 <title> を残す
+    const tabTitle = (json.data.ogTitle ?? '').trim() || json.data.name.trim();
+    if (tabTitle) document.title = tabTitle;
 
     // Extract X Harness base URL: from URL param (priority) or webhook URL
     const urlParams = new URLSearchParams(window.location.search);
