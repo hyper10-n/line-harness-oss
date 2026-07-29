@@ -21,6 +21,8 @@ export interface Form {
   og_title: string | null;
   og_description: string | null;
   og_image_url: string | null;
+  /** migration 053: 1 なら tracked-link reward の解決を行わない (既定 0 = 従来挙動) */
+  disable_reward_resolution: number;
   created_at: string;
   updated_at: string;
 }
@@ -31,6 +33,8 @@ export interface FormSubmission {
   friend_id: string | null;
   data: string; // JSON string
   created_at: string;
+  /** migration 053: 応募送信の冪等キー。既存フォームは NULL */
+  idempotency_key: string | null;
 }
 
 // ── CRUD ─────────────────────────────────────────────────────────────────────
@@ -122,6 +126,7 @@ export interface CreateFormInput {
   ogTitle?: string | null;
   ogDescription?: string | null;
   ogImageUrl?: string | null;
+  disableRewardResolution?: boolean;
 }
 
 export async function createForm(db: D1Database, input: CreateFormInput): Promise<Form> {
@@ -135,9 +140,9 @@ export async function createForm(db: D1Database, input: CreateFormInput): Promis
           on_submit_message_type, on_submit_message_content,
           on_submit_webhook_url, on_submit_webhook_headers, on_submit_webhook_fail_message,
           save_to_metadata, is_active, submit_count,
-          og_title, og_description, og_image_url,
+          og_title, og_description, og_image_url, disable_reward_resolution,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -155,6 +160,7 @@ export async function createForm(db: D1Database, input: CreateFormInput): Promis
       input.ogTitle ?? null,
       input.ogDescription ?? null,
       input.ogImageUrl ?? null,
+      input.disableRewardResolution ? 1 : 0,
       now,
       now,
     )
@@ -179,6 +185,7 @@ export interface UpdateFormInput {
   ogTitle?: string | null;
   ogDescription?: string | null;
   ogImageUrl?: string | null;
+  disableRewardResolution?: boolean;
 }
 
 export async function updateForm(
@@ -209,6 +216,7 @@ export async function updateForm(
            og_title = ?,
            og_description = ?,
            og_image_url = ?,
+           disable_reward_resolution = ?,
            updated_at = ?
        WHERE id = ?`,
     )
@@ -242,6 +250,9 @@ export async function updateForm(
       'ogTitle' in input ? (input.ogTitle ?? null) : existing.og_title,
       'ogDescription' in input ? (input.ogDescription ?? null) : existing.og_description,
       'ogImageUrl' in input ? (input.ogImageUrl ?? null) : existing.og_image_url,
+      'disableRewardResolution' in input
+        ? (input.disableRewardResolution ? 1 : 0)
+        : existing.disable_reward_resolution,
       now,
       id,
     )
@@ -271,10 +282,31 @@ export async function getFormSubmissions(
   return result.results;
 }
 
+/**
+ * 応答喪失後の復元経路。key + form_id で保存済み submission を引く
+ * (本人性の判定は juku_idempotency_keys の claim 行が正 — submission に userId 列はない)
+ */
+export async function getFormSubmissionByIdempotencyKey(
+  db: D1Database,
+  formId: string,
+  idempotencyKey: string,
+): Promise<FormSubmission | null> {
+  return db
+    .prepare(`SELECT * FROM form_submissions WHERE idempotency_key = ? AND form_id = ?`)
+    .bind(idempotencyKey, formId)
+    .first<FormSubmission>();
+}
+
 export interface CreateFormSubmissionInput {
   formId: string;
   friendId?: string | null;
   data: string; // JSON string
+  /**
+   * 冪等キー。migration 053 の部分 UNIQUE INDEX (WHERE idempotency_key IS NOT NULL)
+   * が二重 submission を DB で弾く。既存フォームは NULL のまま渡らないので対象外。
+   * 空文字は NULL ではないため、必ず NULL に落とす
+   */
+  idempotencyKey?: string | null;
 }
 
 export async function createFormSubmission(
@@ -286,10 +318,17 @@ export async function createFormSubmission(
 
   await db
     .prepare(
-      `INSERT INTO form_submissions (id, form_id, friend_id, data, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO form_submissions (id, form_id, friend_id, data, created_at, idempotency_key)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     )
-    .bind(id, input.formId, input.friendId ?? null, input.data, now)
+    .bind(
+      id,
+      input.formId,
+      input.friendId ?? null,
+      input.data,
+      now,
+      input.idempotencyKey || null,
+    )
     .run();
 
   // Increment submit_count

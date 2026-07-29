@@ -10,6 +10,8 @@
  * URL format: https://liff.line.me/{LIFF_ID}?page=form&id={FORM_ID}
  */
 
+import { validateJukuField } from '../services/juku-validation.js';
+
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
   isLoggedIn(): boolean;
@@ -23,14 +25,40 @@ declare const liff: {
 const UUID_STORAGE_KEY = 'lh_uuid';
 const FORM_VERSION = '2.0.0'; // cache buster
 
+/** 送信試行の冪等キーを保持する sessionStorage のキー接頭辞 */
+const IDEMPOTENCY_STORAGE_PREFIX = 'lh_form_idem_';
+
 interface FormField {
   name: string;
   label: string;
-  type: 'text' | 'email' | 'tel' | 'number' | 'textarea' | 'select' | 'radio' | 'checkbox' | 'date';
+  type:
+    | 'text'
+    | 'email'
+    | 'tel'
+    | 'number'
+    | 'textarea'
+    | 'select'
+    | 'radio'
+    | 'checkbox'
+    | 'date'
+    /** 見出し + 説明文。入力欄は持たず、ここでページを区切る */
+    | 'section';
   required?: boolean;
   options?: string[];
   placeholder?: string;
   columns?: number;
+  /** 設問の下に表示する説明文 (同意文・記入例) */
+  description?: string;
+  /** checkbox: 必須時に全選択肢のチェックを要求する */
+  requireAll?: boolean;
+  /** checkbox: 選択数の上限 */
+  maxSelect?: number;
+}
+
+/** section フィールドで区切った 1 画面分 */
+interface FormSection {
+  header: FormField | null;
+  fields: FormField[];
 }
 
 interface FormDef {
@@ -66,6 +94,11 @@ interface FormState {
    * friend's first-touch attribution.
    */
   refTrackedLinkId: string | null;
+  /** section 区切りのフォーム (juku 応募フォーム) のときだけ非空 */
+  sections: FormSection[];
+  sectionIndex: number;
+  /** セクションをまたいで保持する回答 */
+  answers: Record<string, unknown>;
 }
 
 const state: FormState = {
@@ -76,6 +109,9 @@ const state: FormState = {
   submitting: false,
   verifiedXUsername: '',
   refTrackedLinkId: null,
+  sections: [],
+  sectionIndex: 0,
+  answers: {},
 };
 
 // Replier pool loading state (shared between renderFormPage and attachXAutocomplete)
@@ -97,6 +133,25 @@ function apiCall(path: string, options?: RequestInit): Promise<Response> {
   });
 }
 
+/** liff.getIDToken() は LIFF 外・初期化前に throw することがある */
+function safeIdToken(): string | null {
+  try {
+    return liff.getIDToken();
+  } catch {
+    return null;
+  }
+}
+
+/** サーバーが本人性を確定するための ID トークン。取得できない送信は未紐づけ扱い */
+function authHeaders(): Record<string, string> {
+  const token = safeIdToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+function nl2br(text: string): string {
+  return escapeHtml(text).replace(/\\n|\n/g, '<br>');
+}
+
 function getApp(): HTMLElement {
   return document.getElementById('app')!;
 }
@@ -104,9 +159,15 @@ function getApp(): HTMLElement {
 // ========== Field Rendering ==========
 
 function renderField(field: FormField): string {
+  // section は見出しなので入力欄を持たない (renderSectionedForm が見出しを描く)
+  if (field.type === 'section') return '';
+
   const required = field.required ? ' required' : '';
   const placeholder = field.placeholder ? ` placeholder="${escapeHtml(field.placeholder)}"` : '';
   const requiredMark = field.required ? '<span class="required-mark">*</span>' : '';
+  const description = field.description
+    ? `<p class="form-field-description">${nl2br(field.description)}</p>`
+    : '';
 
   // If this is an x_username field, render a fuzzy-search autocomplete input
   if (field.name === 'x_username') {
@@ -183,7 +244,13 @@ function renderField(field: FormField): string {
             </label>`,
         )
         .join('');
-      inputHtml = `<div class="checkbox-group${field.columns === 2 ? ' two-col' : ''}">${boxes}</div>`;
+      const maxHint =
+        field.maxSelect !== undefined
+          ? `<p class="form-field-hint">最大 ${field.maxSelect} つまで選択できます</p>`
+          : '';
+      inputHtml = `<div class="checkbox-group${field.columns === 2 ? ' two-col' : ''}"${
+        field.maxSelect !== undefined ? ` data-max-select="${field.maxSelect}"` : ''
+      }>${boxes}</div>${maxHint}`;
       break;
     }
 
@@ -202,6 +269,7 @@ function renderField(field: FormField): string {
       <label class="form-label" for="field-${escapeHtml(field.name)}">
         ${escapeHtml(field.label)}${requiredMark}
       </label>
+      ${description}
       ${inputHtml}
     </div>
   `;
@@ -359,6 +427,22 @@ function injectStyles(): void {
       color: #e53e3e;
       border: 1px solid rgba(229, 62, 62, 0.3);
     }
+    .form-field-description { font-size: 13px; color: #666; line-height: 1.7; margin: 0 0 8px; white-space: normal; }
+    .form-field-hint { font-size: 12px; color: #888; margin: 6px 0 0; }
+    .form-progress { margin-bottom: 16px; }
+    .form-progress-track { height: 6px; background: #e8e8e8; border-radius: 3px; overflow: hidden; }
+    .form-progress-fill { height: 100%; background: #06C755; transition: width 0.25s; }
+    .form-progress-text { font-size: 12px; color: #666; margin: 6px 0 0; text-align: right; }
+    .form-section-head { margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1.5px solid #eee; }
+    .form-section-head h2 { font-size: 17px; color: #333; margin: 0 0 8px; }
+    .form-section-head p { font-size: 13px; color: #666; line-height: 1.8; margin: 0; }
+    .form-nav { display: flex; gap: 10px; margin-top: 8px; }
+    .form-nav .submit-btn { flex: 1; margin-top: 0; }
+    .back-btn {
+      padding: 14px 20px; border: 1.5px solid #ddd; border-radius: 8px;
+      background: #fff; color: #666; font-size: 15px; font-weight: 600;
+      cursor: pointer; font-family: inherit;
+    }
     .form-success { text-align: center; padding: 40px 20px; }
     .form-success .check { width: 64px; height: 64px; border-radius: 50%; background: #06C755; color: #fff; font-size: 32px; line-height: 64px; margin: 0 auto 16px; }
     .form-success h2 { font-size: 20px; color: #06C755; margin-bottom: 12px; }
@@ -374,6 +458,12 @@ function render(): void {
   if (!formDef) return;
 
   injectStyles();
+
+  if (state.sections.length > 0) {
+    renderSectionedForm();
+    return;
+  }
+
   const app = getApp();
   const profileHtml = !profile?.pictureUrl
     ? ''
@@ -513,6 +603,332 @@ function render(): void {
     `;
 
     attachFormEvents();
+  }
+}
+
+// ========== Sectioned form (section 区切りの段階表示) ==========
+
+/**
+ * section フィールドで fields を画面単位に割る。先頭の section より前に
+ * フィールドがある場合は見出しなしの 1 画面目として扱う。
+ */
+function splitIntoSections(fields: FormField[]): FormSection[] {
+  const sections: FormSection[] = [];
+  let current: FormSection | null = null;
+
+  for (const field of fields) {
+    if (field.type === 'section') {
+      current = { header: field, fields: [] };
+      sections.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { header: null, fields: [] };
+      sections.push(current);
+    }
+    current.fields.push(field);
+  }
+
+  return sections;
+}
+
+function renderSectionedForm(): void {
+  const { formDef, profile, sections, sectionIndex } = state;
+  if (!formDef) return;
+
+  const section = sections[sectionIndex];
+  const isLast = sectionIndex === sections.length - 1;
+  const progress = Math.round(((sectionIndex + 1) / sections.length) * 100);
+  const profileHtml = !profile?.pictureUrl
+    ? ''
+    : `<div class="form-profile">
+        <img src="${profile.pictureUrl}" alt="" />
+        <span>${escapeHtml(profile.displayName)} さん</span>
+      </div>`;
+
+  const headerHtml = section.header
+    ? `<div class="form-section-head">
+        <h2>${escapeHtml(section.header.label)}</h2>
+        ${section.header.description ? `<p>${nl2br(section.header.description)}</p>` : ''}
+      </div>`
+    : '';
+
+  getApp().innerHTML = `
+    <div class="form-page">
+      <div class="form-header">
+        <h1>${nl2br(formDef.name)}</h1>
+        ${profileHtml}
+      </div>
+      <div class="form-progress">
+        <div class="form-progress-track"><div class="form-progress-fill" style="width:${progress}%"></div></div>
+        <p class="form-progress-text">${sectionIndex + 1} / ${sections.length}</p>
+      </div>
+      <form id="section-form" class="form-body" novalidate>
+        ${headerHtml}
+        ${section.fields.map(renderField).join('')}
+        <p class="form-error-msg" id="section-error" hidden></p>
+        <div class="form-nav">
+          ${sectionIndex > 0 ? '<button type="button" class="back-btn" id="backBtn">戻る</button>' : ''}
+          <button type="submit" class="submit-btn" id="${isLast ? 'submitBtn' : 'nextBtn'}">
+            ${isLast ? '送信する' : '次へ →'}
+          </button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  restoreSectionAnswers(section);
+  attachMaxSelectGuards(section);
+
+  document.getElementById('backBtn')?.addEventListener('click', () => {
+    // 入力途中でも失わないよう、検証せずに保持する
+    Object.assign(state.answers, collectSectionValues(section));
+    goToSection(sectionIndex - 1);
+  });
+
+  document.getElementById('section-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const values = collectSectionValues(section);
+    const error = validateSection(section, values);
+    if (error) {
+      showSectionError(error.message);
+      document
+        .querySelector(`[name="${error.field}"]`)
+        ?.closest('.form-field')
+        ?.scrollIntoView({ block: 'center' });
+      return;
+    }
+    Object.assign(state.answers, values);
+    if (isLast) {
+      void submitSectionedForm();
+    } else {
+      void advanceSection(sectionIndex + 1);
+    }
+  });
+}
+
+function showSectionError(message: string): void {
+  const el = document.getElementById('section-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+}
+
+function goToSection(index: number): void {
+  state.sectionIndex = Math.max(0, Math.min(index, state.sections.length - 1));
+  renderSectionedForm();
+  window.scrollTo(0, 0);
+}
+
+function restoreSectionAnswers(section: FormSection): void {
+  for (const field of section.fields) {
+    const saved = state.answers[field.name];
+    if (saved === undefined) continue;
+
+    if (field.type === 'checkbox') {
+      const values = Array.isArray(saved) ? saved.map(String) : [];
+      document
+        .querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]`)
+        .forEach((el) => {
+          el.checked = values.includes(el.value);
+        });
+    } else if (field.type === 'radio') {
+      document
+        .querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]`)
+        .forEach((el) => {
+          el.checked = el.value === String(saved);
+        });
+    } else {
+      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+        `[name="${field.name}"]`,
+      );
+      if (el) el.value = String(saved);
+    }
+  }
+}
+
+/** maxSelect 超過はチェック自体をブロックする (超えてから怒られるのを避ける) */
+function attachMaxSelectGuards(section: FormSection): void {
+  for (const field of section.fields) {
+    if (field.type !== 'checkbox' || field.maxSelect === undefined) continue;
+    const max = field.maxSelect;
+    const boxes = document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]`);
+    boxes.forEach((box) => {
+      box.addEventListener('change', () => {
+        const checked = Array.from(boxes).filter((b) => b.checked);
+        if (checked.length > max) {
+          box.checked = false;
+          showSectionError(`${field.label} は最大 ${max} つまで選択できます`);
+        }
+      });
+    });
+  }
+}
+
+function collectSectionValues(section: FormSection): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const field of section.fields) {
+    if (field.type === 'checkbox') {
+      values[field.name] = Array.from(
+        document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`),
+      ).map((el) => el.value);
+    } else if (field.type === 'radio') {
+      values[field.name] =
+        document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`)?.value ?? '';
+    } else {
+      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+        `[name="${field.name}"]`,
+      );
+      values[field.name] = (el?.value ?? '').trim();
+    }
+  }
+  return values;
+}
+
+/**
+ * セクション通過時の検証。サーバー側 (juku-validation.ts) の関数をそのまま
+ * 呼ぶので、必須・requireAll・maxSelect・選択肢・email/tel/number の形式・
+ * 最大長のすべてが画面とサーバーで同じ規則になる
+ */
+function validateSection(
+  section: FormSection,
+  values: Record<string, unknown>,
+): { field: string; message: string } | null {
+  for (const field of section.fields) {
+    const error = validateJukuField(field, values[field.name]);
+    if (error) return { field: error.field ?? field.name, message: error.message };
+  }
+  return null;
+}
+
+// ── ドラフト (離脱 → 再開) ────────────────────────────────────────────────────
+
+async function loadDraft(): Promise<void> {
+  const { formDef } = state;
+  if (!formDef) return;
+  try {
+    const res = await apiCall(`/api/forms/${formDef.id}/draft`, { headers: authHeaders() });
+    if (!res.ok) return;
+    const json = (await res.json()) as {
+      data?: { data?: Record<string, unknown>; sectionIndex?: number | null } | null;
+    };
+    if (!json.data) return;
+    state.answers = { ...state.answers, ...(json.data.data ?? {}) };
+    const index = json.data.sectionIndex;
+    if (typeof index === 'number') {
+      state.sectionIndex = Math.max(0, Math.min(index, state.sections.length - 1));
+    }
+  } catch {
+    /* 再開できないだけなので握りつぶす */
+  }
+}
+
+async function saveDraft(): Promise<void> {
+  const { formDef } = state;
+  if (!formDef) return;
+  try {
+    await apiCall(`/api/forms/${formDef.id}/draft`, {
+      method: 'PUT',
+      headers: authHeaders(),
+      body: JSON.stringify({ data: state.answers, sectionIndex: state.sectionIndex }),
+    });
+  } catch {
+    /* non-blocking */
+  }
+}
+
+/**
+ * 保存を直列化する。素の fire-and-forget だと、連続でセクションを進めたときに
+ * 先の PUT が後の PUT を追い越して古い回答・古い位置で上書きし得る。
+ */
+let draftSaveChain: Promise<void> = Promise.resolve();
+
+function queueDraftSave(): Promise<void> {
+  draftSaveChain = draftSaveChain.then(saveDraft, saveDraft);
+  return draftSaveChain;
+}
+
+/** 画面は即座に進めたうえで、保存の完了 (順序保証つき) を待つ */
+async function advanceSection(index: number): Promise<void> {
+  goToSection(index);
+  await queueDraftSave();
+}
+
+// ── 送信 (冪等キー付き) ───────────────────────────────────────────────────────
+
+/**
+ * 冪等キーは「送信試行」単位。送信ボタン押下時に採番して sessionStorage に
+ * 保持し、2xx でクリアする。応答喪失後の再送は保持中の同じキーを使うため、
+ * サーバー側で 1 応募・1 受付確認に丸められる。
+ */
+function takeIdempotencyKey(formId: string): string {
+  const storageKey = `${IDEMPOTENCY_STORAGE_PREFIX}${formId}`;
+  try {
+    const existing = sessionStorage.getItem(storageKey);
+    if (existing) return existing;
+    const key = crypto.randomUUID();
+    sessionStorage.setItem(storageKey, key);
+    return key;
+  } catch {
+    return crypto.randomUUID();
+  }
+}
+
+function clearIdempotencyKey(formId: string): void {
+  try {
+    sessionStorage.removeItem(`${IDEMPOTENCY_STORAGE_PREFIX}${formId}`);
+  } catch {
+    /* silent */
+  }
+}
+
+async function submitSectionedForm(): Promise<void> {
+  const { formDef } = state;
+  if (!formDef || state.submitting) return;
+
+  state.submitting = true;
+  const submitBtn = document.getElementById('submitBtn') as HTMLButtonElement | null;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '送信中...';
+  }
+
+  const idempotencyKey = takeIdempotencyKey(formDef.id);
+
+  try {
+    const res = await apiCall(`/api/forms/${formDef.id}/submit`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ data: state.answers }),
+    });
+
+    if (res.ok) {
+      clearIdempotencyKey(formDef.id);
+      renderSuccess();
+      return;
+    }
+
+    const errText = await res.text().catch(() => '');
+    let errMsg = '送信に失敗しました';
+    try {
+      errMsg = (JSON.parse(errText) as { error?: string }).error || errMsg;
+    } catch {
+      errMsg = errText || errMsg;
+    }
+
+    // 検証エラー・締切は「試行の完了」= キーをクリアし、修正後は新しいキーで送る。
+    // 409 (先行処理中) やネットワーク断はキーを保持して同じキーで再送する
+    if (res.status === 400 || res.status === 403) {
+      clearIdempotencyKey(formDef.id);
+    }
+    throw new Error(errMsg);
+  } catch (err) {
+    state.submitting = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '送信する';
+    }
+    showSectionError(err instanceof Error ? err.message : '送信に失敗しました');
   }
 }
 
@@ -663,6 +1079,7 @@ function collectFormData(): Record<string, unknown> {
   const result: Record<string, unknown> = {};
 
   for (const field of formDef.fields) {
+    if (field.type === 'section') continue;
     if (field.type === 'checkbox') {
       const checked = Array.from(
         document.querySelectorAll<HTMLInputElement>(
@@ -691,6 +1108,7 @@ function validateForm(): string | null {
   if (!formDef) return null;
 
   for (const field of formDef.fields) {
+    if (field.type === 'section') continue;
     if (!field.required) continue;
 
     if (field.type === 'checkbox') {
@@ -1228,6 +1646,13 @@ export async function initForm(formId: string | null): Promise<void> {
 
     state.formDef = json.data;
 
+    // section を含むフォーム (juku 応募フォーム) は段階表示 + ドラフト再開に切り替える。
+    // section が無ければ従来の 1 ページ / X Harness 2 ページ描画のまま
+    state.sections = splitIntoSections(json.data.fields);
+    if (!json.data.fields.some((f) => f.type === 'section')) {
+      state.sections = [];
+    }
+
     // og-resolver.ts のタイトルラダーと優先順を揃える。空白のみの og_title を
     // 採用するとタブ題名と OG プレビュー題名が食い違うため trim で判定し、
     // どちらも空なら index.html の静的 <title> を残す
@@ -1252,11 +1677,16 @@ export async function initForm(formId: string | null): Promise<void> {
       state.refTrackedLinkId = refParam;
     }
 
+    if (state.sections.length > 0) {
+      await loadDraft();
+    }
+
     render();
 
     // Record form open event (fire-and-forget)
     apiCall(`/api/forms/${state.formDef!.id}/opened`, {
       method: 'POST',
+      headers: authHeaders(),
       body: JSON.stringify({
         lineUserId: state.profile?.userId,
         friendId: state.friendId,

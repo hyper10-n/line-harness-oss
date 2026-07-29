@@ -58,7 +58,9 @@
     "049_tracked_links_short_code.sql",
     "050_ref_tracking_utm_content.sql",
     "051_messages_log_delivery_type_test.sql",
-    "052_backfill_friends_line_account_id.sql"
+    "052_backfill_friends_line_account_id.sql",
+    "053_juku_selection.sql",
+    "054_forms_juku_columns.sql"
   ],
-  "migrationCount": 59
+  "migrationCount": 61
 }

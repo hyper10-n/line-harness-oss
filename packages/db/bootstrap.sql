@@ -400,7 +400,7 @@ CREATE TABLE form_submissions (
   friend_id  TEXT REFERENCES friends (id) ON DELETE SET NULL,
   data       TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+, idempotency_key TEXT);
 
 CREATE TABLE forms (
   id                    TEXT PRIMARY KEY,
@@ -423,7 +423,7 @@ CREATE TABLE forms (
   og_title                       TEXT,
   og_description                 TEXT,
   og_image_url                   TEXT
-);
+, disable_reward_resolution INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE friend_reminder_deliveries (
   id                TEXT PRIMARY KEY,
@@ -461,6 +461,17 @@ CREATE TABLE friend_scores (
   score_change    INTEGER NOT NULL,
   reason          TEXT,
   created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE TABLE friend_selection_flags (
+  id             TEXT PRIMARY KEY,
+  friend_id      TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
+  kind           TEXT NOT NULL CHECK (kind IN ('caution', 'priority')),
+  reason         TEXT,
+  actor_staff_id TEXT,
+  actor_name     TEXT,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (friend_id, kind)
 );
 
 CREATE TABLE friend_tags (
@@ -512,6 +523,167 @@ CREATE TABLE incoming_webhooks (
   is_active   INTEGER NOT NULL DEFAULT 1,
   created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
   updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE TABLE juku_activity_log (
+  id             TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL REFERENCES juku_applications (id) ON DELETE CASCADE,
+  kind           TEXT NOT NULL
+                   CHECK (kind IN ('status', 'seat', 'rank', 'memo', 'flag', 'link',
+                                   'duplicate_clear', 'intake_retry', 'notification')),
+  detail         TEXT,
+  actor_staff_id TEXT,
+  actor_name     TEXT,
+  reason         TEXT,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE TABLE juku_applications (
+  id                  TEXT PRIMARY KEY,
+  line_account_id     TEXT NOT NULL REFERENCES line_accounts (id),
+  cohort              TEXT NOT NULL,
+  round               INTEGER NOT NULL CHECK (round >= 1 AND round = CAST(round AS INTEGER)),
+  form_submission_id  TEXT NOT NULL UNIQUE REFERENCES form_submissions (id) ON DELETE CASCADE,
+  friend_id           TEXT REFERENCES friends (id) ON DELETE SET NULL,
+  status              TEXT NOT NULL DEFAULT 'applied'
+                        CHECK (status IN ('applied', 'screening', 'accepted', 'confirmed',
+                                          'waitlisted', 'rejected', 'promoted', 'withdrawn')),
+  rejection_reason    TEXT CHECK (rejection_reason IS NULL
+                                  OR rejection_reason IN ('slot', 'mismatch', 'other')),
+  class_code          TEXT,
+  waitlist_rank       INTEGER,
+  note                TEXT,
+  duplicate_of        TEXT REFERENCES juku_applications (id) ON DELETE SET NULL,
+  duplicate_kind      TEXT CHECK (duplicate_kind IS NULL OR duplicate_kind IN ('old', 'new')),
+  duplicate_cleared   INTEGER NOT NULL DEFAULT 0 CHECK (duplicate_cleared IN (0, 1)),
+  promotion_deadline  TEXT,
+  integrity_error     TEXT,
+  -- 不透明な操作トークン (UUID)。全書き込みで新しい UUID に更新し、楽観制御は
+  -- expectedRev/rev の一致で行う。updated_at の時刻値は同時刻衝突があり条件化に使えない
+  rev                 TEXT NOT NULL,
+  -- 受付確認送信の永続 claim。'pending'/'failed' からの楽観 UPDATE で 'sending' を
+  -- 確保してから push し、成功で 'sent'。'sending' 残留は integrity 一覧で手動確認
+  confirmation_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (confirmation_status IN ('pending', 'sending', 'sent', 'failed')),
+  created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- 別期・実在しないクラスへの配席を DB が拒否する
+  FOREIGN KEY (cohort, class_code) REFERENCES juku_classes (cohort, code)
+);
+
+CREATE TABLE juku_classes (
+  cohort       TEXT NOT NULL,
+  code         TEXT NOT NULL,
+  weekday_time TEXT NOT NULL,
+  schedule     TEXT NOT NULL,
+  capacity     INTEGER NOT NULL DEFAULT 4,
+  PRIMARY KEY (cohort, code)
+);
+
+CREATE TABLE juku_diagnosis_results (
+  id             TEXT PRIMARY KEY,
+  external_id    TEXT NOT NULL UNIQUE,
+  line_user_id   TEXT,
+  application_id TEXT REFERENCES juku_applications (id) ON DELETE SET NULL,
+  taken_at       TEXT,
+  payload        TEXT,
+  received_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  link_kind      TEXT CHECK (link_kind IS NULL OR link_kind IN ('auto', 'manual')),
+  superseded     INTEGER NOT NULL DEFAULT 0 CHECK (superseded IN (0, 1)),
+  archived       INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE TABLE juku_form_drafts (
+  id            TEXT PRIMARY KEY,
+  form_id       TEXT NOT NULL REFERENCES forms (id) ON DELETE CASCADE,
+  line_user_id  TEXT NOT NULL,
+  data          TEXT,
+  section_index INTEGER,
+  updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (form_id, line_user_id)
+);
+
+CREATE TABLE juku_form_settings (
+  form_id         TEXT PRIMARY KEY REFERENCES forms (id) ON DELETE CASCADE,
+  line_account_id TEXT NOT NULL REFERENCES line_accounts (id),
+  cohort          TEXT NOT NULL,
+  round           INTEGER NOT NULL CHECK (round >= 1 AND round = CAST(round AS INTEGER)),
+  is_open         INTEGER NOT NULL DEFAULT 1 CHECK (is_open IN (0, 1)),
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (cohort, round)
+);
+
+CREATE TABLE juku_idempotency_keys (
+  key                TEXT PRIMARY KEY,
+  form_id            TEXT NOT NULL REFERENCES forms (id) ON DELETE CASCADE,
+  line_user_id       TEXT,
+  form_submission_id TEXT REFERENCES form_submissions (id) ON DELETE SET NULL,
+  response           TEXT,
+  created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE TABLE juku_notification_runs (
+  id               TEXT PRIMARY KEY,
+  cohort           TEXT NOT NULL,
+  round            INTEGER NOT NULL CHECK (round >= 1 AND round = CAST(round AS INTEGER)),
+  type             TEXT NOT NULL
+                     CHECK (type IN ('accepted', 'rejected', 'waitlisted', 'promoted')),
+  status           TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+  variable_values  TEXT,
+  -- run 作成時の「送信できる」集合の per-target スナップショット (JSON)。
+  -- 完了評価の基準かつ宛先 claim の一致検証の基準
+  expected_targets TEXT NOT NULL,
+  actor_staff_id   TEXT,
+  actor_name       TEXT,
+  started_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  finished_at      TEXT
+);
+
+CREATE TABLE juku_notification_tests (
+  id                    TEXT PRIMARY KEY,
+  cohort                TEXT NOT NULL,
+  round                 INTEGER NOT NULL CHECK (round >= 1 AND round = CAST(round AS INTEGER)),
+  type                  TEXT NOT NULL
+                          CHECK (type IN ('accepted', 'rejected', 'waitlisted', 'promoted')),
+  template_id           TEXT REFERENCES templates (id) ON DELETE SET NULL,
+  template_content_hash TEXT NOT NULL,
+  variables_hash        TEXT NOT NULL,
+  targets_hash          TEXT NOT NULL,
+  tested_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  actor_staff_id        TEXT
+);
+
+CREATE TABLE juku_notifications (
+  id                         TEXT PRIMARY KEY,
+  application_id             TEXT NOT NULL REFERENCES juku_applications (id) ON DELETE CASCADE,
+  type                       TEXT NOT NULL
+                               CHECK (type IN ('accepted', 'rejected', 'waitlisted', 'promoted')),
+  result                     TEXT NOT NULL
+                               CHECK (result IN ('sending', 'success', 'failed', 'unknown', 'alt_contact')),
+  run_id                     TEXT REFERENCES juku_notification_runs (id) ON DELETE SET NULL,
+  template_id                TEXT REFERENCES templates (id) ON DELETE SET NULL,
+  -- claim 時の宛先スナップショット。送信後に friend の解除・再紐づけが起きても
+  -- 「実際に送った宛先」で messages_log 記録と監査ができる
+  sent_friend_id             TEXT,
+  sent_line_user_id          TEXT,
+  -- 展開済み本文とメッセージ種別。テンプレートが後から編集されても
+  -- unknown→success 解消時に messages_log へ正確に復元できる
+  rendered_content           TEXT,
+  rendered_message_type      TEXT CHECK (rendered_message_type IS NULL
+                                         OR rendered_message_type IN ('text', 'flex')),
+  actor_staff_id             TEXT,
+  actor_name                 TEXT,
+  application_status_at_send TEXT,
+  failure_reason             TEXT,
+  alt_contact_at             TEXT,
+  messages_log_id            TEXT,
+  rev                        TEXT NOT NULL,
+  created_at                 TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at                 TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- 「1 応募者 × 1 種別は 1 回まで」の DB 保証
+  UNIQUE (application_id, type)
 );
 
 CREATE TABLE line_accounts (
@@ -975,6 +1147,9 @@ CREATE INDEX idx_form_submissions_form ON form_submissions (form_id);
 
 CREATE INDEX idx_form_submissions_friend ON form_submissions (friend_id);
 
+CREATE UNIQUE INDEX idx_form_submissions_idempotency_key
+  ON form_submissions (idempotency_key) WHERE idempotency_key IS NOT NULL;
+
 CREATE INDEX idx_friend_reminders_friend ON friend_reminders (friend_id);
 
 CREATE INDEX idx_friend_reminders_status ON friend_reminders (status);
@@ -1002,6 +1177,37 @@ CREATE INDEX idx_friends_user_id ON friends (user_id);
 CREATE INDEX idx_health_logs_account ON account_health_logs (line_account_id);
 
 CREATE INDEX idx_idempotency_expires ON booking_idempotency_keys (expires_at);
+
+CREATE INDEX idx_juku_activity_log_app
+  ON juku_activity_log (application_id, created_at);
+
+CREATE INDEX idx_juku_applications_class
+  ON juku_applications (cohort, class_code);
+
+CREATE INDEX idx_juku_applications_cohort_round
+  ON juku_applications (cohort, round, status);
+
+CREATE INDEX idx_juku_applications_friend
+  ON juku_applications (friend_id, cohort, round);
+
+CREATE UNIQUE INDEX idx_juku_applications_waitlist_rank
+  ON juku_applications (cohort, waitlist_rank) WHERE waitlist_rank IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_juku_diagnosis_current
+  ON juku_diagnosis_results (application_id)
+  WHERE application_id IS NOT NULL AND superseded = 0;
+
+CREATE INDEX idx_juku_diagnosis_line_user
+  ON juku_diagnosis_results (line_user_id);
+
+CREATE UNIQUE INDEX idx_juku_notification_runs_active
+  ON juku_notification_runs (cohort, type) WHERE status = 'running';
+
+CREATE INDEX idx_juku_notification_tests_lookup
+  ON juku_notification_tests (cohort, round, type, tested_at);
+
+CREATE INDEX idx_juku_notifications_run
+  ON juku_notifications (run_id, result);
 
 CREATE INDEX idx_line_accounts_display_order
   ON line_accounts (display_order, created_at);

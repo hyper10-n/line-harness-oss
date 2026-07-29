@@ -7,6 +7,7 @@ import {
   updateTemplate,
   deleteTemplate,
 } from '@line-crm/db';
+import { requireRole } from '../middleware/role-guard.js';
 import type { Env } from '../index.js';
 
 const templates = new Hono<Env>();
@@ -118,7 +119,7 @@ templates.get('/api/templates/:id/usages', async (c) => {
   }
 });
 
-templates.post('/api/templates', async (c) => {
+templates.post('/api/templates', requireRole('owner', 'admin'), async (c) => {
   try {
     const body = await c.req.json<{ name: string; category?: string; messageType: string; messageContent: string }>();
     if (!body.name || !body.messageType || !body.messageContent) {
@@ -132,9 +133,9 @@ templates.post('/api/templates', async (c) => {
   }
 });
 
-templates.put('/api/templates/:id', async (c) => {
+templates.put('/api/templates/:id', requireRole('owner', 'admin'), async (c) => {
   try {
-    const id = c.req.param('id');
+    const id = c.req.param('id')!;
     const body = await c.req.json();
     await updateTemplate(c.env.DB, id, body);
     const updated = await getTemplateById(c.env.DB, id);
@@ -149,9 +150,9 @@ templates.put('/api/templates/:id', async (c) => {
   }
 });
 
-templates.delete('/api/templates/:id', async (c) => {
+templates.delete('/api/templates/:id', requireRole('owner', 'admin'), async (c) => {
   try {
-    const id = c.req.param('id');
+    const id = c.req.param('id')!;
     // automations.actions JSON には FK が無いので、削除すると orphan な template_id が
     // 残って実行時に空メッセージ送信→partial fail を引き起こす。auto_replies は
     // ON DELETE SET NULL + inline fallback (responseContent snapshot) で大丈夫だが、

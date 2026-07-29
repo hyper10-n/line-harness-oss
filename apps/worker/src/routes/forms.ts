@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import {
   getForms,
   getFormsWithStats,
@@ -8,20 +9,43 @@ import {
   deleteForm,
   getFormSubmissions,
   createFormSubmission,
+  getFormSubmissionByIdempotencyKey,
   jstNow,
 } from '@line-crm/db';
 import { getFriendByLineUserId, getFriendById } from '@line-crm/db';
 import { enrollFriendInScenario } from '@line-crm/db';
+import {
+  attachSubmissionToJukuIdempotencyKey,
+  claimJukuIdempotencyKey,
+  fillJukuIdempotencyLineUserId,
+  getJukuFormDraft,
+  getJukuFormSettings,
+  getJukuFriendByLineUserId,
+  getJukuIdempotencyKey,
+  isJukuIdempotencyClaimCompatible,
+  saveJukuIdempotencyResponse,
+  upsertJukuFormDraft,
+} from '@line-crm/db';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
 import { resolveStaffAuth } from '../middleware/auth.js';
+import { requireRole } from '../middleware/role-guard.js';
+import { verifyCallerLineUserId } from '../services/liff-auth.js';
+import { validateJukuSubmission, type JukuFormField } from '../services/juku-validation.js';
+import { runJukuIntake } from '../services/juku-intake.js';
 import type {
   Form as DbForm,
   FormSubmission as DbFormSubmission,
   FormUsedByAccount,
+  JukuFormSettingsRow,
 } from '@line-crm/db';
 import type { Env } from '../index.js';
 
 const forms = new Hono<Env>();
+
+/** 先行リクエストが死んだとみなすまでの claim の猶予 */
+const STALE_CLAIM_MS = 60_000;
+
+const CLOSED_FORM_MESSAGE = '応募の受付は終了しました。';
 
 function serializeForm(
   row: DbForm,
@@ -45,6 +69,7 @@ function serializeForm(
     ogTitle: row.og_title,
     ogDescription: row.og_description,
     ogImageUrl: row.og_image_url,
+    disableRewardResolution: Boolean(row.disable_reward_resolution),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     lastSubmittedAt: extra?.lastSubmittedAt ?? null,
@@ -164,7 +189,7 @@ forms.get('/api/forms/:id', async (c) => {
 });
 
 // POST /api/forms — create form
-forms.post('/api/forms', async (c) => {
+forms.post('/api/forms', requireRole('owner', 'admin'), async (c) => {
   try {
     const body = await c.req.json<{
       name: string;
@@ -181,6 +206,7 @@ forms.post('/api/forms', async (c) => {
       ogTitle?: string | null;
       ogDescription?: string | null;
       ogImageUrl?: string | null;
+      disableRewardResolution?: boolean;
     }>();
 
     if (!body.name?.trim()) {
@@ -202,6 +228,7 @@ forms.post('/api/forms', async (c) => {
       ogTitle: body.ogTitle ?? null,
       ogDescription: body.ogDescription ?? null,
       ogImageUrl: body.ogImageUrl ?? null,
+      disableRewardResolution: body.disableRewardResolution,
     });
 
     return c.json({ success: true, data: serializeForm(form) }, 201);
@@ -212,9 +239,9 @@ forms.post('/api/forms', async (c) => {
 });
 
 // PUT /api/forms/:id — update form
-forms.put('/api/forms/:id', async (c) => {
+forms.put('/api/forms/:id', requireRole('owner', 'admin'), async (c) => {
   try {
-    const id = c.req.param('id');
+    const id = c.req.param('id')!;
     const body = await c.req.json<{
       name?: string;
       description?: string | null;
@@ -231,6 +258,7 @@ forms.put('/api/forms/:id', async (c) => {
       ogTitle?: string | null;
       ogDescription?: string | null;
       ogImageUrl?: string | null;
+      disableRewardResolution?: boolean;
     }>();
 
     // POST と同じ必須制約を更新にも課す (空名はタブタイトル等の表示が壊れる)
@@ -255,6 +283,8 @@ forms.put('/api/forms/:id', async (c) => {
     if (body.ogTitle !== undefined) updates.ogTitle = body.ogTitle;
     if (body.ogDescription !== undefined) updates.ogDescription = body.ogDescription;
     if (body.ogImageUrl !== undefined) updates.ogImageUrl = body.ogImageUrl;
+    if (body.disableRewardResolution !== undefined)
+      updates.disableRewardResolution = body.disableRewardResolution;
 
     const updated = await updateForm(c.env.DB, id, updates as any);
 
@@ -270,9 +300,9 @@ forms.put('/api/forms/:id', async (c) => {
 });
 
 // DELETE /api/forms/:id
-forms.delete('/api/forms/:id', async (c) => {
+forms.delete('/api/forms/:id', requireRole('owner', 'admin'), async (c) => {
   try {
-    const id = c.req.param('id');
+    const id = c.req.param('id')!;
     const form = await getFormById(c.env.DB, id);
     if (!form) {
       return c.json({ success: false, error: 'Form not found' }, 404);
@@ -308,6 +338,27 @@ forms.post('/api/forms/:id/opened', async (c) => {
     const body = await c.req.json<{ lineUserId?: string; friendId?: string }>();
     const lineUserId = body.lineUserId;
     const friendId = body.friendId;
+
+    // juku フォームは ID トークンで確定した userId から friend を解決する。
+    // 既存フォームは users.id を friendId として送ってくるため form_opens.friend_id
+    // が欠落するが、その挙動は温存する (juku 経路でだけ不整合を解消する)
+    const jukuSettings = await getJukuFormSettings(c.env.DB, formId);
+    if (jukuSettings) {
+      const verifiedUserId = await verifyLineUserIdSafely(c);
+      const jukuFriend = verifiedUserId
+        ? await getJukuFriendByLineUserId(c.env.DB, verifiedUserId, jukuSettings.line_account_id)
+        : null;
+      await c.env.DB.prepare(
+        'INSERT INTO form_opens (id, form_id, friend_id, friend_name, opened_at) VALUES (?, ?, ?, ?, ?)',
+      ).bind(
+        crypto.randomUUID(),
+        formId,
+        jukuFriend?.id ?? null,
+        jukuFriend?.display_name ?? null,
+        jstNow(),
+      ).run();
+      return c.json({ success: true });
+    }
 
     // Resolve friend
     let friend = friendId
@@ -365,6 +416,63 @@ forms.post('/api/forms/:id/partial', async (c) => {
   }
 });
 
+// GET /api/forms/:id/draft — juku フォームのドラフト取得 (ID トークン必須)。
+// 既存フォームの POST /partial は挙動温存のためそのまま残す
+forms.get('/api/forms/:id/draft', async (c) => {
+  try {
+    const formId = c.req.param('id');
+    const settings = await getJukuFormSettings(c.env.DB, formId);
+    if (!settings) {
+      return c.json({ success: false, error: 'Draft is not available for this form' }, 404);
+    }
+    const lineUserId = await verifyLineUserIdSafely(c);
+    if (!lineUserId) {
+      return c.json({ success: false, error: 'Unauthorized' }, 401);
+    }
+    const draft = await getJukuFormDraft(c.env.DB, formId, lineUserId);
+    if (!draft) {
+      return c.json({ success: true, data: null });
+    }
+    return c.json({
+      success: true,
+      data: {
+        data: JSON.parse(draft.data || '{}') as Record<string, unknown>,
+        sectionIndex: draft.section_index,
+        updatedAt: draft.updated_at,
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/forms/:id/draft error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// PUT /api/forms/:id/draft — セクション通過時の一時保存 (ID トークン必須)
+forms.put('/api/forms/:id/draft', async (c) => {
+  try {
+    const formId = c.req.param('id');
+    const settings = await getJukuFormSettings(c.env.DB, formId);
+    if (!settings) {
+      return c.json({ success: false, error: 'Draft is not available for this form' }, 404);
+    }
+    const lineUserId = await verifyLineUserIdSafely(c);
+    if (!lineUserId) {
+      return c.json({ success: false, error: 'Unauthorized' }, 401);
+    }
+    const body = await c.req.json<{ data?: Record<string, unknown>; sectionIndex?: number }>();
+    await upsertJukuFormDraft(c.env.DB, {
+      formId,
+      lineUserId,
+      data: JSON.stringify(body.data ?? {}),
+      sectionIndex: typeof body.sectionIndex === 'number' ? body.sectionIndex : null,
+    });
+    return c.json({ success: true });
+  } catch (err) {
+    console.error('PUT /api/forms/:id/draft error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
 // POST /api/forms/:id/submit — submit form (public, used by LIFF)
 forms.post('/api/forms/:id/submit', async (c) => {
   try {
@@ -373,6 +481,18 @@ forms.post('/api/forms/:id/submit', async (c) => {
     if (!form) {
       return c.json({ success: false, error: 'Form not found' }, 404);
     }
+    // juku_form_settings に登録があるフォームだけ juku 経路。未登録フォームは
+    // 検証・partial・副作用とも完全に従来経路 (1 行も挙動を変えない)。
+    // is_active の評価より先に分岐するのは、受付済み送信の再送 (冪等キーによる
+    // 復元) をフォーム無効化で塞がないため — juku 経路では新規受付のときだけ
+    // is_active を見る (handleJukuSubmit の ③)
+    const jukuSettings = await getJukuFormSettings(c.env.DB, formId);
+    if (jukuSettings) {
+      // await しないと reject がこの try/catch をすり抜け、未処理の rejection に
+      // なる (レスポンスが返らない)
+      return await handleJukuSubmit(c, form, jukuSettings);
+    }
+
     if (!form.is_active) {
       return c.json({ success: false, error: 'This form is no longer accepting responses' }, 400);
     }
@@ -488,8 +608,11 @@ forms.post('/api/forms/:id/submit', async (c) => {
       // reward twice via URL tampering) is intentionally NOT enforced. The
       // product is opt-in oriented and the engagement gate handles real
       // anti-fraud upstream.
+      //
+      // disable_reward_resolution=1 のフォームは reward 経路を持たない (migration
+      // 053)。既定 0 なので既存フォームの挙動は変わらない。
       let rewardTemplate: import('@line-crm/db').MessageTemplate | null = null;
-      {
+      if (!form.disable_reward_resolution) {
         const { getFriendById, getTrackedLinkById, getMessageTemplateById } = await import('@line-crm/db');
         const { resolveRewardTemplate } = await import('../services/reward-resolver.js');
         rewardTemplate = await resolveRewardTemplate(
@@ -708,6 +831,171 @@ forms.post('/api/forms/:id/submit', async (c) => {
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
+
+// ─── juku (志望校選び塾) 応募フォーム ──────────────────────────────────────────
+
+/**
+ * ID トークンの検証。戻り値 null に加えて例外 (LINE verify API 障害・
+ * getLineAccounts 失敗) も「検証不能」として扱う。素で呼ぶと 500 になり、
+ * 本来は未紐づけ応募として受け付けるべき送信を拒否してしまう。
+ */
+async function verifyLineUserIdSafely(c: Context<Env>): Promise<string | null> {
+  try {
+    return await verifyCallerLineUserId(c.req.header('Authorization'), c.env);
+  } catch (err) {
+    console.error('juku: id token verification failed:', err);
+    return null;
+  }
+}
+
+function serializeJukuResult(submission: DbFormSubmission, applicationId: string) {
+  return {
+    success: true,
+    data: { ...serializeSubmission(submission), applicationId },
+  };
+}
+
+/**
+ * 応募の送信 (実装要件定義書 §3 の順序):
+ *   ①ID トークン検証 → ②冪等キーの照合 → ③is_open → ④検証 → ⑤claim →
+ *   ⑥submission 作成 (key を刻む) → ⑦intake → ⑧応答を claim 行に保存
+ */
+async function handleJukuSubmit(
+  c: Context<Env>,
+  form: DbForm,
+  settings: JukuFormSettingsRow,
+): Promise<Response> {
+  const db = c.env.DB;
+  const formId = form.id;
+
+  // ① 本人性検証 (検証不能なら未紐づけ応募として受け付ける)
+  const verifiedUserId = await verifyLineUserIdSafely(c);
+
+  const body = await c.req.json<{ data?: Record<string, unknown> }>();
+  const submissionData = body.data ?? {};
+
+  // クライアントがキーを付けられなかった場合はサーバーで採番する。受付を
+  // 拒否するより、重複応募を §7.2.2 の重複判定で検知させるほうが実害が小さい
+  const headerKey = c.req.header('Idempotency-Key')?.trim();
+  const idempotencyKey = headerKey || crypto.randomUUID();
+
+  const fields = JSON.parse(form.fields || '[]') as JukuFormField[];
+  const validationError = validateJukuSubmission(fields, submissionData);
+
+  // ② 既存 claim の照合 (受付済み送信の再送は is_active・is_open・validation を
+  // 再評価しない)
+  let claim = await getJukuIdempotencyKey(db, idempotencyKey);
+
+  if (!claim) {
+    // ③ フォーム無効化・締切
+    if (!form.is_active) {
+      return c.json({ success: false, error: 'This form is no longer accepting responses' }, 400);
+    }
+    if (!settings.is_open) {
+      return c.json({ success: false, error: CLOSED_FORM_MESSAGE }, 403);
+    }
+    // ④ サーバー側検証
+    if (validationError) {
+      return c.json({ success: false, error: validationError.message }, 400);
+    }
+    // ⑤ claim (INSERT が通った側だけが本処理に進む)
+    const claimed = await claimJukuIdempotencyKey(db, {
+      key: idempotencyKey,
+      formId,
+      lineUserId: verifiedUserId,
+    });
+    if (!claimed) claim = await getJukuIdempotencyKey(db, idempotencyKey);
+  }
+
+  // 本人性の照合規則は claim 行の規則そのものなので db 側の述語を使う
+  if (claim && !isJukuIdempotencyClaimCompatible(claim, { formId, lineUserId: verifiedUserId })) {
+    return c.json({ success: false, error: 'Idempotency-Key conflict' }, 409);
+  }
+
+  // 新規保存する経路の友だち解決は、今回のリクエストで検証できた userId だけを
+  // 使う (claim にある userId を新しい回答の帰属に流用しない)
+  const verifiedFriend = verifiedUserId
+    ? await getJukuFriendByLineUserId(db, verifiedUserId, settings.line_account_id)
+    : null;
+
+  const intakeInput = {
+    form,
+    settings,
+    friendId: verifiedFriend?.id ?? null,
+    lineUserId: verifiedUserId,
+    apiOrigin: new URL(c.req.url).origin,
+  };
+
+  if (claim) {
+    if (verifiedUserId && !claim.line_user_id) {
+      await fillJukuIdempotencyLineUserId(db, idempotencyKey, verifiedUserId);
+    }
+
+    if (claim.response) {
+      return c.json(JSON.parse(claim.response) as Record<string, unknown>, 201);
+    }
+
+    // 応答喪失後の復元。本人性は claim 行で判定済みなので key + form_id で引く
+    const saved = await getFormSubmissionByIdempotencyKey(db, formId, idempotencyKey);
+    if (saved) {
+      // 保存済み応募の再開に限り、claim 行に記録済みの line_user_id を本人性の
+      // 正とする。初回に検証できた本人性を、再送時の verify API 障害で失って
+      // 未紐づけ応募に降格させないため (新規保存の経路には適用しない)
+      const recoveredUserId = verifiedUserId ?? claim.line_user_id;
+      const recoveredFriend =
+        recoveredUserId === verifiedUserId
+          ? verifiedFriend
+          : recoveredUserId
+            ? await getJukuFriendByLineUserId(db, recoveredUserId, settings.line_account_id)
+            : null;
+
+      const { application } = await runJukuIntake(c.env, {
+        ...intakeInput,
+        friendId: recoveredFriend?.id ?? null,
+        lineUserId: recoveredUserId,
+        formSubmissionId: saved.id,
+      });
+      const payload = serializeJukuResult(saved, application.id);
+      await saveJukuIdempotencyResponse(db, idempotencyKey, JSON.stringify(payload));
+      return c.json(payload, 201);
+    }
+
+    const claimAge = Date.now() - new Date(claim.created_at).getTime();
+    if (!(claimAge > STALE_CLAIM_MS)) {
+      // 先行リクエストが実行中。即時に引き継ぐと二重 submission になる
+      return c.json(
+        { success: false, error: '送信処理中です。しばらくしてからお試しください。' },
+        409,
+        { 'Retry-After': '3' },
+      );
+    }
+    // 先行は死んだとみなして引き継ぐ。ここで保存するのは今回のリクエストの
+    // 回答なので、先行が通した検証には依拠せず改めて検証する
+    if (validationError) {
+      return c.json({ success: false, error: validationError.message }, 400);
+    }
+  }
+
+  // ⑥ submission の作成 INSERT 自体に冪等キーを刻む
+  const submission = await createFormSubmission(db, {
+    formId,
+    friendId: verifiedFriend?.id ?? null,
+    data: JSON.stringify(submissionData),
+    idempotencyKey,
+  });
+  await attachSubmissionToJukuIdempotencyKey(db, idempotencyKey, submission.id);
+
+  // ⑦ 応募受付 (副作用の失敗は integrity_error に記録され、応答は 201 のまま)
+  const { application } = await runJukuIntake(c.env, {
+    ...intakeInput,
+    formSubmissionId: submission.id,
+  });
+
+  // ⑧ 応答を claim 行に保存 (以降の再送はここから即返却される)
+  const payload = serializeJukuResult(submission, application.id);
+  await saveJukuIdempotencyResponse(db, idempotencyKey, JSON.stringify(payload));
+  return c.json(payload, 201);
+}
 
 async function callFormWebhook(
   form: DbForm,

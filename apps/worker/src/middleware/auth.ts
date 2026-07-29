@@ -193,6 +193,10 @@ export async function authMiddleware(c: Context<Env>, next: Next): Promise<Respo
     path.match(/^\/api\/forms\/[^/]+\/submit$/) ||
     path.match(/^\/api\/forms\/[^/]+\/opened$/) ||
     path.match(/^\/api\/forms\/[^/]+\/partial$/) ||
+    // juku フォームのドラフト。API キーではなく LIFF の ID トークンで所有者を
+    // 確定する (ハンドラ側で必須検証)。GET/PUT に限定して他メソッドは通さない
+    ((c.req.method === 'GET' || c.req.method === 'PUT') &&
+      /^\/api\/forms\/[^/]+\/draft$/.test(path)) ||
     // フォーム定義の公開取得 (LIFF 用)。パスだけで skip すると同一パスの
     // PUT (書き換え) / DELETE (削除) まで無認証で通ってしまうため GET に限定する
     ((c.req.method === 'GET' || c.req.method === 'HEAD') && /^\/api\/forms\/[^/]+$/.test(path)) ||

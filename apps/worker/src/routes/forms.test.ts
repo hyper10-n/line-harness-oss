@@ -53,6 +53,7 @@ vi.mock('@line-crm/db', async (importOriginal) => {
     getFormById: vi.fn(async () => currentRow),
     updateForm: vi.fn(async () => currentRow),
     createForm: vi.fn(async () => currentRow),
+    deleteForm: vi.fn(async () => undefined),
     getStaffByApiKey: vi.fn(async (_db: unknown, token: string) => {
       if (token !== 'staff-key') return null;
       return { id: 'staff-1', name: 'Staff One', role: 'admin' };
@@ -63,8 +64,15 @@ vi.mock('@line-crm/db', async (importOriginal) => {
 const { forms } = await import('./forms.js');
 const db = await import('@line-crm/db');
 
-function app() {
+// 変更系は requireRole('owner','admin') を通るので、authMiddleware が本番で
+// 設定する staff を差し込む (公開 GET は Authorization ヘッダ由来の
+// resolveStaffAuth を見るため、この変数の影響を受けない)
+function app(role: 'owner' | 'admin' | 'staff' = 'owner') {
   const a = new Hono<Env>();
+  a.use('*', async (c, next) => {
+    c.set('staff', { id: 'staff-1', name: 'Staff', role });
+    await next();
+  });
   a.route('/', forms);
   return a;
 }
@@ -177,6 +185,29 @@ describe('GET /api/forms/:id (public serializer)', () => {
     const { body } = await getForm('form-1', { Authorization: 'Bearer wrong-key' });
     expect('onSubmitWebhookHeaders' in body.data).toBe(false);
     expect(JSON.stringify(body)).not.toContain('super-secret');
+  });
+});
+
+describe('フォーム定義の変更系は owner / admin 限定 (権限表 §3)', () => {
+  const cases: Array<[string, 'POST' | 'PUT' | 'DELETE', string]> = [
+    ['作成', 'POST', '/api/forms'],
+    ['更新', 'PUT', '/api/forms/form-1'],
+    ['削除', 'DELETE', '/api/forms/form-1'],
+  ];
+
+  test.each(cases)('staff は %s を実行できないべき', async (_name, method, path) => {
+    const res = await app('staff').request(path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: method === 'DELETE' ? undefined : JSON.stringify({ name: 'フォーム' }),
+    }, env);
+    expect(res.status).toBe(403);
+  });
+
+  test('admin は削除できるべき', async () => {
+    currentRow = GAS_FORM_ROW;
+    const res = await app('admin').request('/api/forms/form-1', { method: 'DELETE' }, env);
+    expect(res.status).toBe(200);
   });
 });
 
