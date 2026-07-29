@@ -2,13 +2,17 @@ import { Hono, type Context } from 'hono';
 import {
   addFriendSelectionFlag,
   applyJukuTransition,
+  archiveJukuDiagnosis,
   claimJukuNotificationRun,
   clearJukuDuplicate,
   closeJukuNotificationRun,
+  countUnmatchedJukuDiagnosisByLineUser,
   finalizeJukuNotificationRun,
   getAccountSetting,
+  findJukuAutoLinkTarget,
   getFormById,
   getFormSubmissionById,
+  getJukuDiagnosisById,
   getJukuApplicationById,
   getJukuApplicationByFormSubmissionId,
   getJukuApplicationWithAnswers,
@@ -19,16 +23,19 @@ import {
   getLatestJukuNotificationTest,
   getLineAccountById,
   getTemplateById,
+  linkJukuDiagnosis,
   listActiveJukuNotificationRuns,
   listFriendSelectionFlags,
   listJukuActivityLog,
   listJukuApplications,
   listJukuClasses,
+  listJukuDiagnosisCandidatesForLineUser,
   listJukuDiagnosisForApplication,
   listJukuNotificationsByRun,
   listJukuNotificationsForApplication,
   listJukuNotificationsForCohort,
   listJukuOrphanSubmissions,
+  listUnmatchedJukuDiagnosis,
   parseExpectedTargets,
   patchJukuApplication,
   recordJukuAltContact,
@@ -40,12 +47,15 @@ import {
   setJukuApplicationFriend,
   setJukuApplicationIntegrityError,
   toJstString,
+  unarchiveJukuDiagnosis,
+  unlinkJukuDiagnosis,
   upsertJukuFormSettings,
   type JukuActivityLogInput,
   type JukuActorInput,
   type JukuApplicationListRow,
   type JukuApplicationWithAnswers,
   type JukuClassRow,
+  type JukuDiagnosisRow,
   type JukuFormSettingsRow,
   type JukuNotificationRow,
   type JukuNotificationRunRow,
@@ -584,6 +594,10 @@ interface BoardApplication {
   email: string | null;
   phone: string | null;
   childEntryYear: string | null;
+  /** 児童情報。一覧では出さないが、紐づけ解消の候補行が別児童を見分けるのに要る
+   *  (screens §5-2) */
+  childAge: string | null;
+  childGender: string | null;
   prepStatus: string[];
   prepStatusNote: string | null;
   classChoices: (string | null)[];
@@ -604,6 +618,8 @@ interface BoardApplication {
     total: number;
     linkKind: string | null;
   } | null;
+  /** この応募の友だちの結果が未突合プールにいる件数 (screens §1-5 の `未突合` バッジ) */
+  unmatchedCandidateCount: number;
   notifications: Array<{ type: string; result: string; createdAt: string }>;
 }
 
@@ -635,7 +651,11 @@ function diagnosisSummary(row: JukuApplicationListRow) {
   };
 }
 
-export function toBoardRow(row: JukuApplicationListRow): BoardRow {
+export function toBoardRow(
+  row: JukuApplicationListRow,
+  /** LINE userId ごとの未突合件数。渡されない経路 (通知・配席) はバッジを使わない */
+  unmatchedByLineUser?: Map<string, number>,
+): BoardRow {
   const answers = parseAnswers(row.answers);
   const motivation = answerText(answers, 'motivation');
   const longAnswerLength = LONG_ANSWER_KEYS.reduce(
@@ -685,6 +705,8 @@ export function toBoardRow(row: JukuApplicationListRow): BoardRow {
     email: answerText(answers, 'email'),
     phone: answerText(answers, 'phone'),
     childEntryYear: answerText(answers, 'child_entry_year'),
+    childAge: answerText(answers, 'child_age'),
+    childGender: answerText(answers, 'child_gender'),
     prepStatus: answerList(answers, 'prep_status'),
     prepStatusNote: answerText(answers, 'prep_status_note'),
     classChoices: choices,
@@ -698,6 +720,9 @@ export function toBoardRow(row: JukuApplicationListRow): BoardRow {
     isWebinarUnwatched: answerText(answers, 'webinar_status') === WEBINAR_UNWATCHED_OPTION,
     selectionFlags: (row.flag_kinds ?? '').split(',').filter(Boolean),
     diagnosis: diagnosisSummary(row),
+    unmatchedCandidateCount: row.friend_line_user_id
+      ? (unmatchedByLineUser?.get(row.friend_line_user_id) ?? 0)
+      : 0,
     notifications,
   };
 
@@ -780,6 +805,8 @@ function buildSummary(
   maxWaitlistRank: number,
   /** 応募行が作られなかった受付済み回答。一覧に現れないのでここで足す */
   orphanCount: number,
+  /** 未突合プールの総件数。診断結果は期を持たないので期で絞らない */
+  unmatchedDiagnosisCount: number,
 ) {
   const statuses: Record<string, number> = {
     applied: 0,
@@ -808,8 +835,7 @@ function buildSummary(
     maxWaitlistRank,
     emptySeats: classStats.reduce((sum, c) => sum + c.emptySeats, 0),
     overCapacityClasses: classStats.filter((c) => c.isOver).map((c) => c.code),
-    // 未突合プールは M4 (診断突合) で開通する。取り込み経路が無い間は常に 0
-    unmatchedDiagnosisCount: 0,
+    unmatchedDiagnosisCount,
   };
 }
 
@@ -863,8 +889,7 @@ function matchesFilters(row: BoardRow, f: BoardFilters): boolean {
   if (f.diagnosis === 'done' && !row.view.diagnosis) return false;
   if (f.diagnosis === 'none' && row.view.diagnosis) return false;
   if (f.diagnosis === 'quality' && !row.view.diagnosis?.hasQualityFlag) return false;
-  // 未突合プールは M4 まで空。候補ありの行は存在しないので常に 0 件になる
-  if (f.diagnosis === 'unmatched') return false;
+  if (f.diagnosis === 'unmatched' && row.view.unmatchedCandidateCount === 0) return false;
 
   if (f.linked === 'unlinked' && row.raw.friend_id) return false;
 
@@ -991,11 +1016,23 @@ juku.get('/api/juku/applications', async (c) => {
     const includeDuplicateOld = url.searchParams.get('includeDuplicateOld') === '1';
 
     const classes = await listJukuClasses(c.env.DB, cohort);
+    // 診断結果は期を持たない (突合キーは LINE userId) ので、未突合プールは期で
+    // 絞らずに集計する
+    const unmatchedGroups = await countUnmatchedJukuDiagnosisByLineUser(c.env.DB);
+    const unmatchedByLineUser = new Map(
+      unmatchedGroups
+        .filter((g): g is { line_user_id: string; total: number } => g.line_user_id !== null)
+        .map((g) => [g.line_user_id, g.total]),
+    );
+    const unmatchedTotal = unmatchedGroups.reduce((sum, g) => sum + g.total, 0);
+
     // 母集団は常に期の全件。募集ラウンドは表示のフィルタであって集計の単位では
     // ない — 席は期で 1 つなので、ラウンドで絞ると他ラウンドが埋めた席が見えなく
     // なり、定員超過の検知が壊れる
     const rows = cohort
-      ? (await listJukuApplications(c.env.DB, { cohort })).map(toBoardRow)
+      ? (await listJukuApplications(c.env.DB, { cohort })).map((row) =>
+          toBoardRow(row, unmatchedByLineUser),
+        )
       : [];
 
     // サマリーとクラス統計は表示トグルに関係なく重複(旧) を除く (§0-E)
@@ -1006,6 +1043,7 @@ juku.get('/api/juku/applications', async (c) => {
       classStats,
       cohort ? await getJukuMaxWaitlistRank(c.env.DB, cohort) : 0,
       cohort ? (await listJukuOrphanSubmissions(c.env.DB, cohort)).length : 0,
+      unmatchedTotal,
     );
 
     // 「128 件中 12 件」の分母は期の全件 (表示トグルだけを反映)。ラウンドを含む
@@ -1042,7 +1080,7 @@ juku.get('/api/juku/classes', async (c) => {
     const { cohort } = await resolveCohort(c.env.DB, url.searchParams.get('cohort'));
     const classes = await listJukuClasses(c.env.DB, cohort);
     const rows = cohort
-      ? (await listJukuApplications(c.env.DB, { cohort })).map(toBoardRow)
+      ? (await listJukuApplications(c.env.DB, { cohort })).map((row) => toBoardRow(row))
       : [];
     const scope = rows.filter((row) => !isDuplicateOld(row));
 
@@ -1078,6 +1116,23 @@ juku.get('/api/juku/applications/:id', async (c) => {
       ? await listFriendSelectionFlags(c.env.DB, application.friend_id)
       : [];
 
+    // 未突合の候補 (screens §2-3)。当人の LINE userId を持つ未突合の結果だけを
+    // 出す。パネル内での直接紐づけは「候補 1 件 かつ この友だちの有効応募が
+    // 1 件」のときに限る — 別児童の複数応募を推測で確定させない (spec §7.3.1)
+    const lineUserId = target?.friend_line_user_id ?? null;
+    const diagnosisCandidates = lineUserId
+      ? await listJukuDiagnosisCandidatesForLineUser(c.env.DB, lineUserId)
+      : [];
+    const soleValidApplication = lineUserId
+      ? await findJukuAutoLinkTarget(c.env.DB, lineUserId)
+      : null;
+    // 既に現在診断がある場合はパネルから直接紐づけさせない — §5-2 の差し替え
+    // 2 段確認を迂回する経路になるため、紐づけ画面の警告フローへ送る
+    const canLinkCandidateDirectly =
+      diagnosisCandidates.length === 1 &&
+      soleValidApplication?.applicationId === id &&
+      !diagnosis.some((row) => row.superseded === 0);
+
     return c.json({
       success: true,
       data: {
@@ -1100,13 +1155,9 @@ juku.get('/api/juku/applications/:id', async (c) => {
           altContactAt: n.alt_contact_at,
           createdAt: n.created_at,
         })),
-        diagnosis: diagnosis.map((d) => ({
-          id: d.id,
-          takenAt: d.taken_at,
-          payload: parseAnswers(d.payload),
-          linkKind: d.link_kind,
-          superseded: Boolean(d.superseded),
-        })),
+        diagnosis: diagnosis.map(serializeDiagnosis),
+        diagnosisCandidates: diagnosisCandidates.map(serializeDiagnosis),
+        canLinkCandidateDirectly,
         selectionFlags: flags.map((flag) => ({
           kind: flag.kind,
           reason: flag.reason,
@@ -1960,6 +2011,269 @@ juku.post('/api/juku/intake/confirm-resolve', requireRole('owner', 'admin'), asy
   }
 });
 
+// ─── 診断 (§4.4) ─────────────────────────────────────────────────────────────
+//
+// 取り込み経路 (juku-diagnosis-sync) は I/F 合意待ちで未開通なので、通常は
+// プールが空のまま動く。紐づけ・解除・対象外はすべて owner/admin 限定 ——
+// 誤紐づけが「別人の当落通知」に直結するため (screens §5-1)。
+//
+// 自動確定はしない。どの操作も人の明示的な実行で、履歴に残す。
+
+/** 診断カードが読む JSON は I/F 合意前なので、パースだけしてそのまま返す */
+function serializeDiagnosis(row: JukuDiagnosisRow) {
+  return {
+    id: row.id,
+    externalId: row.external_id,
+    lineUserId: row.line_user_id,
+    applicationId: row.application_id,
+    takenAt: row.taken_at,
+    payload: parseAnswers(row.payload),
+    receivedAt: row.received_at,
+    linkKind: row.link_kind,
+    superseded: Boolean(row.superseded),
+    archived: Boolean(row.archived),
+  };
+}
+
+/** 応募の現在診断 (差し替え CAS の実値・競合時に返す最新状態) */
+async function currentDiagnosisOf(
+  db: D1Database,
+  applicationId: string,
+): Promise<JukuDiagnosisRow | null> {
+  const rows = await listJukuDiagnosisForApplication(db, applicationId);
+  return rows.find((row) => row.superseded === 0) ?? null;
+}
+
+// GET /api/juku/diagnosis/unmatched — 未突合プール (?archived=1 で対象外処分済み)
+juku.get('/api/juku/diagnosis/unmatched', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const url = new URL(c.req.url);
+    const archived = url.searchParams.get('archived') === '1';
+    const rows = await listUnmatchedJukuDiagnosis(c.env.DB, { archived });
+
+    return c.json({
+      success: true,
+      data: {
+        archived,
+        results: rows.map((row) => ({
+          ...serializeDiagnosis(row),
+          friendId: row.friend_id,
+          friendDisplayName: row.friend_display_name,
+        })),
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/juku/diagnosis/unmatched error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/juku/diagnosis/:id/link — 紐づけ (既存最新があれば同一バッチで差し替え)
+//
+// 差し替えは「今この応募に付いている診断」を expectedCurrentDiagnosisId として
+// 明示させる (null = 現在診断なしと認識)。画面が警告を出した時点の認識と実際が
+// ずれていれば 409 — 差し替え確認を見ないまま既存診断を降格させない。
+juku.post('/api/juku/diagnosis/:id/link', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const parsed = await readJsonBody<{
+      applicationId?: unknown;
+      expectedCurrentDiagnosisId?: unknown;
+    }>(c);
+    if (!parsed.ok) return c.json(BAD_BODY, 400);
+
+    const { applicationId, expectedCurrentDiagnosisId } = parsed.body;
+    if (typeof applicationId !== 'string' || applicationId === '') {
+      return c.json({ success: false, error: 'applicationId は必須です' }, 400);
+    }
+    if (
+      !('expectedCurrentDiagnosisId' in parsed.body) ||
+      !(typeof expectedCurrentDiagnosisId === 'string' || expectedCurrentDiagnosisId === null)
+    ) {
+      return c.json(
+        {
+          success: false,
+          error:
+            'expectedCurrentDiagnosisId は必須です (現在診断が無いと認識している場合は null)',
+        },
+        400,
+      );
+    }
+
+    const diagnosis = await getJukuDiagnosisById(c.env.DB, id);
+    if (!diagnosis) {
+      return c.json({ success: false, error: '診断結果が見つかりません' }, 404);
+    }
+    const application = await getJukuApplicationById(c.env.DB, applicationId);
+    if (!application) {
+      return c.json({ success: false, error: 'Application not found' }, 404);
+    }
+
+    const current = await currentDiagnosisOf(c.env.DB, applicationId);
+    const conflict = (message: string) =>
+      c.json(
+        {
+          success: false,
+          error: message,
+          code: 'conflict',
+          data: { currentDiagnosis: current ? serializeDiagnosis(current) : null },
+        },
+        409,
+      );
+
+    // 既に紐づけ済み・対象外の結果はバッチに入れない (履歴の誤記録も同時に防ぐ)
+    if (diagnosis.application_id || diagnosis.archived === 1 || diagnosis.superseded === 1) {
+      return conflict('この診断結果は既に紐づけ済みか対象外です。一覧を再読込してください');
+    }
+    if ((current?.id ?? null) !== expectedCurrentDiagnosisId) {
+      return conflict(
+        current
+          ? 'この応募には別の診断結果が紐づいています。差し替えになる点を確認してからやり直してください'
+          : 'この応募の診断結果は解除済みです。最新の状態を確認してからやり直してください',
+      );
+    }
+
+    const { linked, supersededCount } = await linkJukuDiagnosis(c.env.DB, {
+      diagnosisId: id,
+      applicationId,
+      linkKind: 'manual',
+      expectedCurrentDiagnosisId,
+      actor: actorOf(c),
+      snapshot: { externalId: diagnosis.external_id, takenAt: diagnosis.taken_at },
+    });
+    // 事前確認を通っても、読み取りとバッチの間に別の操作が入れば 0 行になる
+    if (!linked) {
+      const latestCurrent = await currentDiagnosisOf(c.env.DB, applicationId);
+      return c.json(
+        {
+          success: false,
+          error: '他の操作と競合しました。最新の状態を確認してから再実行してください',
+          code: 'conflict',
+          data: { currentDiagnosis: latestCurrent ? serializeDiagnosis(latestCurrent) : null },
+        },
+        409,
+      );
+    }
+
+    const latest = await getJukuDiagnosisById(c.env.DB, id);
+    return c.json({
+      success: true,
+      data: {
+        diagnosis: latest ? serializeDiagnosis(latest) : null,
+        /** 既存の最新診断を過去受診へ降格した (差し替え) */
+        replaced: supersededCount > 0,
+      },
+    });
+  } catch (err) {
+    console.error('POST /api/juku/diagnosis/:id/link error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/juku/diagnosis/:id/unlink — 紐づけ解除 (未突合プールへ戻す)
+juku.post('/api/juku/diagnosis/:id/unlink', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const diagnosis = await getJukuDiagnosisById(c.env.DB, id);
+    if (!diagnosis) {
+      return c.json({ success: false, error: '診断結果が見つかりません' }, 404);
+    }
+    const previousApplicationId = diagnosis.application_id;
+    // 未突合・過去受診はそもそも解除の対象外 (差し替えの旧結果は応募参照を保つ)
+    if (!previousApplicationId || diagnosis.superseded === 1) {
+      return c.json(
+        {
+          success: false,
+          error: 'この診断結果は紐づいていないか、過去受診として保持されています',
+          code: 'conflict',
+        },
+        409,
+      );
+    }
+
+    // 解除先を読み取り時点の応募に固定する。割り込みで別の応募に付け替わって
+    // いた場合は 0 行になり、履歴が別人の応募に付くことがない
+    const { unlinked } = await unlinkJukuDiagnosis(c.env.DB, {
+      diagnosisId: id,
+      expectedApplicationId: previousApplicationId,
+      actor: actorOf(c),
+      snapshot: { externalId: diagnosis.external_id, takenAt: diagnosis.taken_at },
+    });
+    if (!unlinked) {
+      return c.json(
+        {
+          success: false,
+          error: '他の操作と競合しました。最新の状態を確認してから再実行してください',
+          code: 'conflict',
+        },
+        409,
+      );
+    }
+
+    const latest = await getJukuDiagnosisById(c.env.DB, id);
+    return c.json({
+      success: true,
+      data: { diagnosis: latest ? serializeDiagnosis(latest) : null },
+    });
+  } catch (err) {
+    console.error('POST /api/juku/diagnosis/:id/unlink error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/juku/diagnosis/:id/archive — 対象外 (応募と無関係な結果を未突合から外す)
+juku.post('/api/juku/diagnosis/:id/archive', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const diagnosis = await getJukuDiagnosisById(c.env.DB, id);
+    if (!diagnosis) {
+      return c.json({ success: false, error: '診断結果が見つかりません' }, 404);
+    }
+
+    const { applied } = await archiveJukuDiagnosis(c.env.DB, id);
+    if (!applied) {
+      return c.json(
+        {
+          success: false,
+          error: '紐づけ済みか、既に対象外です。一覧を再読込してください',
+          code: 'conflict',
+        },
+        409,
+      );
+    }
+    return c.json({ success: true, data: { id, archived: true } });
+  } catch (err) {
+    console.error('POST /api/juku/diagnosis/:id/archive error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/juku/diagnosis/:id/unarchive — 対象外の取り消し
+juku.post('/api/juku/diagnosis/:id/unarchive', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const diagnosis = await getJukuDiagnosisById(c.env.DB, id);
+    if (!diagnosis) {
+      return c.json({ success: false, error: '診断結果が見つかりません' }, 404);
+    }
+
+    const { applied } = await unarchiveJukuDiagnosis(c.env.DB, id);
+    if (!applied) {
+      return c.json(
+        {
+          success: false,
+          error: '紐づけ済みか、既に未突合です。一覧を再読込してください',
+          code: 'conflict',
+        },
+        409,
+      );
+    }
+    return c.json({ success: true, data: { id, archived: false } });
+  } catch (err) {
+    console.error('POST /api/juku/diagnosis/:id/unarchive error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
 
 // ─── 通知 (§4.3) ─────────────────────────────────────────────────────────────
 //
@@ -2049,7 +2363,7 @@ async function loadNotificationContext(
     listJukuApplications(db, { cohort }),
     listJukuNotificationsForCohort(db, cohort),
   ]);
-  const rows = rawRows.map(toBoardRow);
+  const rows = rawRows.map((row) => toBoardRow(row));
   // 充足数・超過の定義は選考ボードと 1 か所で共有する (n/4 と通知のブロック判定が
   // 食い違うと、配席ボードで解消したのに送信できない、が起きる)
   const classStats = buildClassStats(classes, rows.filter((row) => !isDuplicateOld(row)));

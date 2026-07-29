@@ -73,7 +73,7 @@ export default function ApplicantTable({
 
   return (
     <div className="bg-white border border-gray-200 rounded-lg overflow-x-auto">
-      <table className="min-w-[1570px] w-full text-xs">
+      <table className="min-w-[1620px] w-full text-xs">
         <thead className="bg-gray-50 sticky top-0 z-10">
           <tr className="text-left text-gray-500">
             <th className="w-10 px-2 py-2 sticky left-0 bg-gray-50 z-10">
@@ -89,7 +89,7 @@ export default function ApplicantTable({
             <th className="w-60 px-2 py-2">応募理由（抜粋）</th>
             <th className="w-[140px] px-2 py-2">診断</th>
             <th className="w-[132px] px-2 py-2">状態</th>
-            <th className="w-24 px-2 py-2">配席</th>
+            <th className="w-[148px] px-2 py-2">配席</th>
             <th className="w-[68px] px-2 py-2">補欠順</th>
             <th className="w-24 px-2 py-2">通知</th>
             <th className="w-24 px-2 py-2">応募日時</th>
@@ -104,12 +104,16 @@ export default function ApplicantTable({
               <tr
                 key={application.id}
                 onClick={() => onSelectRow(application.id)}
-                className={`align-top cursor-pointer ${
-                  isActive ? 'bg-emerald-50' : 'hover:bg-gray-50'
+                className={`group align-top cursor-pointer ${
+                  isActive ? 'bg-green-50' : 'hover:bg-gray-50'
                 }`}
               >
+                {/* sticky 列は横スクロール時に下を透かさないため背景が必須。行ホバーの
+                    灰色を group-hover で引き継ぐ (選択中の緑はホバーより優先する) */}
                 <td
-                  className={`px-2 py-2 sticky left-0 z-10 ${isActive ? 'bg-emerald-50' : 'bg-white'}`}
+                  className={`px-2 py-2 sticky left-0 z-10 ${
+                    isActive ? 'bg-green-50' : 'bg-white group-hover:bg-gray-50'
+                  }`}
                   onClick={(e) => e.stopPropagation()}
                 >
                   <input
@@ -124,7 +128,9 @@ export default function ApplicantTable({
                   />
                 </td>
                 <td
-                  className={`px-2 py-2 sticky left-10 z-10 ${isActive ? 'bg-emerald-50' : 'bg-white'}`}
+                  className={`px-2 py-2 sticky left-10 z-10 ${
+                    isActive ? 'bg-green-50' : 'bg-white group-hover:bg-gray-50'
+                  }`}
                 >
                   <div className="font-bold text-gray-900 truncate">
                     {application.applicantName ?? '（氏名なし）'}
@@ -203,7 +209,7 @@ export default function ApplicantTable({
                   </span>
                 </td>
                 <td className="px-2 py-2">
-                  <DiagnosisCell application={application} />
+                  <DiagnosisCell application={application} canManage={canAdminOverride} />
                 </td>
                 <td className="px-2 py-2 relative" onClick={(e) => e.stopPropagation()}>
                   <button

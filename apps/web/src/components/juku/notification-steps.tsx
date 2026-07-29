@@ -57,9 +57,9 @@ export function NotificationStepper({
               title={gates[step].reason ?? undefined}
               className={`px-2.5 py-1 rounded-full font-medium ${
                 active
-                  ? 'bg-emerald-700 text-white'
+                  ? 'bg-[#06C755] text-white'
                   : reachable
-                    ? 'text-emerald-800 hover:bg-emerald-50'
+                    ? 'text-green-800 hover:bg-green-50'
                     : 'text-gray-300 cursor-not-allowed'
               }`}
             >
@@ -90,16 +90,16 @@ export function NotificationTypeCard({
       onClick={() => onSelect(summary.type)}
       className={`text-left px-3 py-2.5 rounded-lg border min-h-[44px] w-full ${
         selected
-          ? 'border-emerald-700 bg-emerald-50'
+          ? 'border-[#06C755] bg-green-50'
           : selectable
-            ? 'border-gray-200 bg-white hover:border-emerald-300'
+            ? 'border-gray-200 bg-white hover:border-green-300'
             : 'border-gray-100 bg-gray-50 cursor-not-allowed'
       }`}
     >
       <p className={`text-sm font-bold ${selectable ? 'text-gray-900' : 'text-gray-400'}`}>
         {NOTIFICATION_TYPE_LABELS[summary.type]}
       </p>
-      <p className={`text-xs mt-1 ${selectable ? 'text-emerald-800' : 'text-gray-400'}`}>
+      <p className={`text-xs mt-1 ${selectable ? 'text-green-800' : 'text-gray-400'}`}>
         送信できる {summary.sendableCount} 名
       </p>
       <p className="text-[11px] text-gray-400">
@@ -196,9 +196,9 @@ export function TargetList({
                 <td className="px-3 py-1.5 text-right text-gray-700">{row.count} 名</td>
               </tr>
             ))}
-            <tr className="bg-emerald-50">
-              <td className="px-3 py-1.5 font-bold text-emerald-900">送信できる</td>
-              <td className="px-3 py-1.5 text-right font-bold text-emerald-900">
+            <tr className="bg-green-50">
+              <td className="px-3 py-1.5 font-bold text-green-900">送信できる</td>
+              <td className="px-3 py-1.5 text-right font-bold text-green-900">
                 {summary.sendableCount} 名
               </td>
             </tr>
@@ -226,7 +226,7 @@ export function TargetList({
                       {target.friendId && (
                         <Link
                           href={`/chats?friend=${encodeURIComponent(target.friendId)}`}
-                          className="underline text-emerald-800"
+                          className="underline text-green-800"
                         >
                           個別トーク
                         </Link>
@@ -235,8 +235,8 @@ export function TargetList({
                   )}
                   {key === 'unlinked' && (
                     <Link
-                      href={`/juku?cohort=${encodeURIComponent(cohort)}&linked=unlinked&q=${encodeURIComponent(target.applicantName ?? '')}`}
-                      className="underline text-emerald-800"
+                      href={`/juku/links?cohort=${encodeURIComponent(cohort)}&application=${encodeURIComponent(target.applicationId)}&from=notifications`}
+                      className="underline text-green-800"
                     >
                       紐づけを解消する
                     </Link>
@@ -300,7 +300,7 @@ export function TemplatePicker({
     return (
       <p className="text-xs text-gray-500">
         通知に使えるテンプレート（テキスト / Flex）がありません。
-        <Link href="/templates" className="ml-1 underline text-emerald-800">
+        <Link href="/templates" className="ml-1 underline text-green-800">
           テンプレート管理
         </Link>
         で作成してください

@@ -163,16 +163,23 @@ export default function JukuSeatsPage() {
         {groups.map((group) => (
           <section key={group.weekday} className="bg-white border border-gray-200 rounded-lg p-3">
             <h2 className="text-sm font-bold text-gray-700 mb-2">{group.weekday}</h2>
-            <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${group.classes.length}, minmax(0, 1fr))` }}>
-              {group.classes.map((cls) => (
-                <ClassColumn
-                  key={cls.code}
-                  cls={cls}
-                  cohort={board?.cohort}
-                  applications={applications}
-                  onOpenEmptySeat={() => setFillTargetCode(cls.code)}
-                />
-              ))}
+            {/*
+              クラス列は 1fr で等分すると、曜日あたりのクラス数が増えたときに
+              1 列が読めない幅まで潰れる。最小幅を持たせたうえで、収まらない分は
+              この曜日カードの中だけを横スクロールさせる (ページ全体は横に伸ばさない)
+            */}
+            <div className="overflow-x-auto">
+              <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${group.classes.length}, minmax(140px, 1fr))` }}>
+                {group.classes.map((cls) => (
+                  <ClassColumn
+                    key={cls.code}
+                    cls={cls}
+                    cohort={board?.cohort}
+                    applications={applications}
+                    onOpenEmptySeat={() => setFillTargetCode(cls.code)}
+                  />
+                ))}
+              </div>
             </div>
           </section>
         ))}
@@ -212,7 +219,7 @@ export default function JukuSeatsPage() {
                   {openClass && (
                     <button
                       onClick={() => setFillTargetCode(openClass.code)}
-                      className="text-[11px] px-1.5 py-0.5 rounded border border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100"
+                      className="text-[11px] px-1.5 py-0.5 rounded border border-green-300 text-green-800 bg-green-50 hover:bg-green-100"
                     >
                       {openClass.code} に空きあり
                     </button>
@@ -292,7 +299,7 @@ function ClassColumn({
           cls.isOver
             ? 'bg-red-50 text-red-700 border-red-200'
             : seated.length >= cls.capacity
-              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              ? 'bg-green-50 text-green-800 border-green-200'
               : 'bg-gray-50 text-gray-700 border-gray-200'
         }`}
       >
@@ -319,7 +326,7 @@ function ClassColumn({
           <button
             key={`empty-${i}`}
             onClick={onOpenEmptySeat}
-            className="w-full px-2 py-2 text-[11px] text-gray-400 border-dashed border-t border-gray-200 hover:bg-emerald-50 hover:text-emerald-700"
+            className="w-full px-2 py-2 text-[11px] text-gray-400 border-dashed border-t border-gray-200 hover:bg-green-50 hover:text-green-700"
           >
             ＋ 空席
           </button>
@@ -345,7 +352,7 @@ function ClassColumn({
             choiceScope: 'first',
             status: 'applied,screening',
           })}
-          className="block border-t border-gray-200 px-2 py-1.5 text-[11px] text-gray-500 hover:bg-gray-50 hover:text-emerald-700"
+          className="block border-t border-gray-200 px-2 py-1.5 text-[11px] text-gray-500 hover:bg-gray-50 hover:text-green-700"
         >
           第1希望の未決定 {cls.firstChoicePending}
         </Link>
@@ -370,15 +377,16 @@ function SeatCell({
   const rank = choiceRank(application, code)
   return (
     <div className={`px-2 py-1.5 text-[11px] ${isOverflow ? 'bg-red-50 border-l-2 border-red-400' : ''}`}>
-      <div className="flex items-center gap-1">
+      {/* truncate は flex 子の min-width:auto を外さないと効かず、長い氏名が列幅を押し広げる */}
+      <div className="flex items-center gap-1 min-w-0">
         {rank ? (
-          <span className="text-emerald-700 font-bold">{['①', '②', '③'][rank - 1] ?? `${rank}`}</span>
+          <span className="shrink-0 text-green-700 font-bold">{['①', '②', '③'][rank - 1] ?? `${rank}`}</span>
         ) : (
-          <span className="px-1 rounded text-[9px] bg-amber-100 text-amber-800">希望外</span>
+          <span className="shrink-0 px-1 rounded text-[9px] bg-amber-100 text-amber-800">希望外</span>
         )}
         <Link
           href={boardHref(cohort, { q: application.applicantName ?? '' })}
-          className="truncate text-gray-800 hover:underline"
+          className="min-w-0 truncate text-gray-800 hover:underline"
         >
           {application.applicantName ?? '（氏名なし）'}
         </Link>
@@ -446,7 +454,7 @@ function SeatFillModal({
           disabled={isFull}
           title={isFull ? 'この席は埋まりました' : undefined}
           onClick={() => setOpenId(openId === application.id ? null : application.id)}
-          className="text-xs px-2 py-1 rounded border border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:border-gray-200 disabled:text-gray-400 disabled:bg-gray-50"
+          className="text-xs px-2 py-1 rounded border border-green-300 text-green-800 bg-green-50 hover:bg-green-100 disabled:border-gray-200 disabled:text-gray-400 disabled:bg-gray-50"
         >
           この席へ{warn && ' ⚠'}
         </button>
@@ -527,7 +535,7 @@ function SeatFillModal({
 
           <Link
             href={boardHref(cohort, { choiceClass: cls.code, status: 'screening' })}
-            className="mt-4 inline-block text-xs text-emerald-700 hover:underline"
+            className="mt-4 inline-block text-xs text-green-700 hover:underline"
           >
             一覧を {cls.code} 希望で絞り込んで開く →
           </Link>

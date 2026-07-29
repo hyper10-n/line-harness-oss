@@ -60,3 +60,19 @@ export async function deleteJukuFormDraft(
     .bind(formId, lineUserId)
     .run();
 }
+
+/**
+ * 受付停止 (is_open=0) のフォームのドラフトを一括削除する (6h tick)。
+ * 締切後に残った入力途中のデータは復元先がなく、個人情報を持ち続けるだけになる。
+ */
+export async function deleteJukuDraftsForClosedForms(
+  db: D1Database,
+): Promise<{ deleted: number }> {
+  const result = await db
+    .prepare(
+      `DELETE FROM juku_form_drafts
+        WHERE form_id IN (SELECT form_id FROM juku_form_settings WHERE is_open = 0)`,
+    )
+    .run();
+  return { deleted: result.meta?.changes ?? 0 };
+}

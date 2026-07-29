@@ -93,6 +93,7 @@ const state = {
   transitionCalls: [] as Record<string, unknown>[],
   maxWaitlistRank: 3,
   orphans: [] as Array<Record<string, unknown>>,
+  unmatchedGroups: [] as Array<{ line_user_id: string | null; total: number }>,
   integrityWrites: [] as Array<{ id: string; value: string | null }>,
   submission: {
     id: 'sub-1',
@@ -156,6 +157,7 @@ vi.mock('@line-crm/db', async (importOriginal) => {
     listFriendSelectionFlags: vi.fn(async () => []),
     listJukuIntegrityApplications: vi.fn(async () => []),
     listJukuOrphanSubmissions: vi.fn(async () => state.orphans),
+    countUnmatchedJukuDiagnosisByLineUser: vi.fn(async () => state.unmatchedGroups),
     searchJukuFriendCandidates: vi.fn(async () => [
       {
         id: 'friend-2',
@@ -197,14 +199,16 @@ vi.mock('@line-crm/db', async (importOriginal) => {
 const { juku } = await import('./juku.js');
 const { toJstString } = await import('@line-crm/db');
 
+// bind を挟まない prepare().all() も D1 の正規の使い方 (プレースホルダの無い
+// クエリ)。両方生やしておかないとモックの穴で本番と挙動が食い違う
+const statementStub = {
+  first: async () => state.friend,
+  all: async () => ({ results: [] }),
+  run: async () => ({ meta: { changes: 1 } }),
+};
+
 const dbStub = {
-  prepare: () => ({
-    bind: () => ({
-      first: async () => state.friend,
-      all: async () => ({ results: [] }),
-      run: async () => ({ meta: { changes: 1 } }),
-    }),
-  }),
+  prepare: () => ({ ...statementStub, bind: () => statementStub }),
 } as unknown as D1Database;
 
 const env = { DB: dbStub, API_KEY: 'env-key' } as Env['Bindings'];
@@ -244,6 +248,7 @@ beforeEach(() => {
   state.transitionCalls = [];
   state.maxWaitlistRank = 3;
   state.orphans = [];
+  state.unmatchedGroups = [];
   state.integrityWrites = [];
   state.submission = {
     id: 'sub-1',
@@ -496,8 +501,8 @@ describe('GET /api/juku/applications — フィルタ', () => {
     }
   });
 
-  test('診断の未突合フィルタは取り込み経路が無い間 0 件を返すべき', async () => {
-    state.rows = [row({ id: 'app-1' })];
+  test('未突合プールが空なら未突合フィルタは 0 件・バッジも出ないべき', async () => {
+    state.rows = [row({ id: 'app-1', friend_line_user_id: 'U1' })];
 
     const res = (await (
       await get('/api/juku/applications?diagnosis=unmatched')
@@ -505,6 +510,33 @@ describe('GET /api/juku/applications — フィルタ', () => {
 
     expect(res.data.filtered).toBe(0);
     expect(res.data.summary.unmatchedDiagnosisCount).toBe(0);
+  });
+
+  test('未突合の候補がある応募だけを未突合フィルタで拾うべき', async () => {
+    state.rows = [
+      row({ id: 'app-1', friend_line_user_id: 'U1' }),
+      row({ id: 'app-2', friend_line_user_id: 'U2' }),
+      // 未紐づけの応募は LINE userId が無いので候補を持てない
+      row({ id: 'app-3', friend_id: null, friend_line_user_id: null }),
+    ];
+    state.unmatchedGroups = [
+      { line_user_id: 'U1', total: 2 },
+      // 誰の結果か分からない未突合も総数には数える (解消は必要)
+      { line_user_id: null, total: 1 },
+    ];
+
+    const filtered = (await (
+      await get('/api/juku/applications?diagnosis=unmatched')
+    ).json()) as {
+      data: {
+        applications: Array<{ id: string; unmatchedCandidateCount: number }>;
+        summary: { unmatchedDiagnosisCount: number };
+      };
+    };
+
+    expect(filtered.data.applications.map((a) => a.id)).toEqual(['app-1']);
+    expect(filtered.data.applications[0].unmatchedCandidateCount).toBe(2);
+    expect(filtered.data.summary.unmatchedDiagnosisCount).toBe(3);
   });
 
   test('診断連携のキーが未作成なら syncStatus は null を返すべき (帯を出さない)', async () => {

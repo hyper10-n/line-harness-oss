@@ -127,7 +127,7 @@ export default function IntegrityErrorList({
                       <button
                         disabled={busyId === orphan.formSubmissionId}
                         onClick={() => void retry(orphan.formSubmissionId)}
-                        className="shrink-0 px-3 py-1 text-xs font-medium rounded text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+                        className="shrink-0 px-3 py-1 text-xs font-medium rounded text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
                       >
                         再実行
                       </button>
@@ -163,7 +163,7 @@ export default function IntegrityErrorList({
                           <button
                             disabled={busyId === row.formSubmissionId}
                             onClick={() => void retry(row.formSubmissionId)}
-                            className="px-3 py-1 text-xs font-medium rounded text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+                            className="px-3 py-1 text-xs font-medium rounded text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
                           >
                             再実行
                           </button>

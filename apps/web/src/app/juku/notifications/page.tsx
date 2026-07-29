@@ -283,7 +283,7 @@ export default function JukuNotificationsPage() {
         <Header title="当落通知を送る" />
         <div className="p-6">
           <p className="text-sm text-gray-700">この画面を開く権限がありません（owner / admin 限定）</p>
-          <Link href="/juku" className="text-xs underline text-emerald-800">
+          <Link href="/juku" className="text-xs underline text-green-800">
             選考ボードへ
           </Link>
         </div>
@@ -387,7 +387,7 @@ export default function JukuNotificationsPage() {
                   type="button"
                   disabled={!gates[3].reachable}
                   onClick={() => setStep(3)}
-                  className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+                  className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
                 >
                   文面へ進む
                 </button>
@@ -443,7 +443,7 @@ export default function JukuNotificationsPage() {
                   type="button"
                   disabled={!gates[4].reachable}
                   onClick={() => setStep(4)}
-                  className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+                  className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
                 >
                   テスト送信へ進む
                 </button>
@@ -478,7 +478,7 @@ export default function JukuNotificationsPage() {
                   type="button"
                   disabled={!gates[5].reachable}
                   onClick={() => setConfirming(true)}
-                  className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+                  className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
                 >
                   送信する
                 </button>

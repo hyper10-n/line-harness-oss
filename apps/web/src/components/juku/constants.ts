@@ -45,10 +45,12 @@ export const STATUS_ORDER: JukuStatus[] = [
 export const STATUS_BADGE_CLASS: Record<JukuStatus, string> = {
   applied: 'bg-gray-100 text-gray-700 border border-gray-200',
   screening: 'bg-blue-100 text-blue-800 border border-blue-200',
-  accepted: 'bg-emerald-700 text-white border border-emerald-700',
-  confirmed: 'bg-emerald-900 text-white border border-emerald-900',
+  // LINE 緑 (#06C755) は白文字だと 2.26:1 で AA に届かない。11px のバッジは
+  // 可読性を優先して黒文字 (9.31:1) にする
+  accepted: 'bg-[#06C755] text-white border border-[#06C755]',
+  confirmed: 'bg-[#046C3B] text-white border border-[#046C3B]',
   waitlisted: 'bg-amber-100 text-amber-900 border border-amber-300',
-  promoted: 'bg-white text-emerald-800 border border-emerald-700',
+  promoted: 'bg-white text-green-800 border border-[#06C755]',
   rejected: 'bg-white text-gray-500 border border-gray-300',
   withdrawn: 'bg-gray-50 text-gray-400 border border-gray-200 line-through',
 }
@@ -78,7 +80,7 @@ export const FLAG_LABELS: Record<JukuFlagKind, string> = {
 
 /** バスツアー可否の記号化 (screens §1-2 C3) */
 export const BUS_TOUR_SYMBOLS: Record<string, { symbol: string; className: string }> = {
-  参加できる: { symbol: '◎', className: 'text-emerald-700' },
+  参加できる: { symbol: '◎', className: 'text-green-700' },
   一部参加なら可能: { symbol: '△', className: 'text-amber-600' },
   参加できない: { symbol: '✕', className: 'text-gray-400' },
   まだ分からない: { symbol: '?', className: 'text-gray-400' },

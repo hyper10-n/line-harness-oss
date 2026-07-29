@@ -10,6 +10,7 @@ import IntegrityErrorList from '@/components/juku/integrity-error-list'
 import SelectionFilterBar from '@/components/juku/filter-bar'
 import SelectionSummaryBar from '@/components/juku/summary-bar'
 import type { StatusChangeRequest } from '@/components/juku/cells'
+import { isDiagnosisSyncStopped } from '@/components/juku/diagnosis-logic'
 import { api } from '@/lib/api'
 import type {
   JukuBoardApplication,
@@ -320,7 +321,7 @@ export default function JukuBoardPage() {
       )}
 
       {/* 診断連携の帯は「キーが存在し、停止している」ときだけ出す (§2.3) */}
-      {board?.diagnosisSyncStatus && (
+      {isDiagnosisSyncStopped(board?.diagnosisSyncStatus ?? null) && (
         <div className="mb-3 border border-amber-200 bg-amber-50 rounded px-3 py-2 text-xs text-amber-800">
           診断結果の連携が停止しています。他の情報は最新です。
         </div>
@@ -330,6 +331,7 @@ export default function JukuBoardPage() {
         <>
           <SelectionSummaryBar
             board={board}
+            canManage={canManage}
             onFilterStatus={(status: JukuStatus) => patch({ status: [status] })}
             onFilterUnlinked={() => patch({ linked: 'unlinked' })}
             onFilterClass={(code) => patch({ classCode: [code] })}
@@ -360,7 +362,7 @@ export default function JukuBoardPage() {
                 まだ応募がありません。応募フォームが LINE
                 に配信されると、ここに応募者が並びます。
               </p>
-              <Link href="/form-submissions" className="mt-2 inline-block text-emerald-700 hover:underline">
+              <Link href="/form-submissions" className="mt-2 inline-block text-green-700 hover:underline">
                 フォーム設定を見る
               </Link>
             </div>

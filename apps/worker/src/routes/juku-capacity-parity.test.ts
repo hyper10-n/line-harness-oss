@@ -69,7 +69,7 @@ function row(input: {
 
 /** 選考ボード側の超過集合 (buildClassStats の isOver がそのまま事前ゲートになる) */
 function boardOverCapacity(rows: JukuApplicationListRow[]): string[] {
-  const scope = rows.map(toBoardRow).filter((r) => r.raw.duplicate_kind !== 'old');
+  const scope = rows.map((row) => toBoardRow(row)).filter((r) => r.raw.duplicate_kind !== 'old');
   return buildClassStats(CLASSES, scope)
     .filter((cls) => cls.isOver)
     .map((cls) => cls.code)

@@ -7,6 +7,7 @@ import { useAccount } from '@/contexts/account-context'
 import type { AccountWithStats } from '@/contexts/account-context'
 import { countryFlag } from '@/lib/country-flag'
 import { UNANSWERED_REFRESH_EVENT } from '@/lib/events'
+import { resolveActiveHref } from './nav-active'
 
 const appVersion = process.env.APP_VERSION || '0.0.0'
 const appCommitSha = process.env.APP_COMMIT_SHA || 'local'
@@ -22,6 +23,17 @@ const menuSections = [
       { href: '/', label: 'ダッシュボード', icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6' },
       { href: '/friends', label: '友だち管理', icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z' },
       { href: '/chats', label: '個別チャット', icon: 'M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z' },
+    ],
+  },
+  // 日常業務の入口。基盤 (配信・分析…) より上に置き、塊として見せる
+  {
+    label: '志望校選び塾',
+    emphasis: true,
+    items: [
+      { href: '/juku', label: '選考ボード', icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4' },
+      { href: '/juku/seats', label: '配席', icon: 'M4 6h16M4 6v12a1 1 0 001 1h14a1 1 0 001-1V6M8 10h.01M12 10h.01M16 10h.01M8 14h.01M12 14h.01M16 14h.01' },
+      { href: '/juku/notifications', label: '通知', icon: 'M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9' },
+      { href: '/juku/links', label: '紐づけ解消', icon: 'M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1' },
     ],
   },
   {
@@ -66,14 +78,6 @@ const menuSections = [
     ],
   },
   {
-    label: '志望校選び塾',
-    items: [
-      { href: '/juku', label: '選考ボード', icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4' },
-      { href: '/juku/seats', label: '配席', icon: 'M4 6h16M4 6v12a1 1 0 001 1h14a1 1 0 001-1V6M8 10h.01M12 10h.01M16 10h.01M8 14h.01M12 14h.01M16 14h.01' },
-      { href: '/juku/notifications', label: '通知', icon: 'M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9' },
-    ],
-  },
-  {
     label: '設定',
     items: [
       { href: '/staff', label: 'スタッフ管理', icon: 'M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z' },
@@ -86,6 +90,10 @@ const menuSections = [
     ],
   },
 ]
+
+// 現在地は「ロールで隠れている項目も含む」全 href から決める。隠れている
+// /juku/notifications を直接開いたとき、親の選考ボードが光るのを避ける。
+const allHrefs = menuSections.flatMap((section) => section.items.map((item) => item.href))
 
 function AccountAvatar({ account, size = 32 }: { account: AccountWithStats; size?: number }) {
   const displayName = account.displayName || account.name
@@ -253,7 +261,7 @@ export default function Sidebar() {
     return () => { document.body.style.overflow = '' }
   }, [isOpen])
 
-  const isActive = (href: string) => href === '/' ? pathname === '/' : pathname.startsWith(href)
+  const activeHref = resolveActiveHref(pathname, allHrefs)
 
   const sidebarContent = (
     <>
@@ -275,51 +283,61 @@ export default function Sidebar() {
 
       {/* ナビゲーション */}
       <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {menuSections.map((section, si) => (
-          <div key={si}>
-            {section.label && (
-              <div className="pt-5 pb-2 px-3">
-                <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider">{section.label}</p>
-              </div>
-            )}
-            {section.items.filter((item) => {
-              if (item.href === '/staff' && staffRole !== 'owner') return false
-              if (item.href === '/accounts' && staffRole === 'staff') return false
-              // 通知は owner / admin 限定 (spec §3)。押せないボタンではなく非表示にする
-              if (item.href === '/juku/notifications' && staffRole === 'staff') return false
-              return true
-            }).map((item) => {
-              const active = isActive(item.href)
-              const isDanger = 'danger' in item && item.danger
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                    active
-                      ? 'text-white'
-                      : isDanger
-                        ? 'text-red-500 hover:bg-red-50'
-                        : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
-                  }`}
-                  style={active ? { backgroundColor: isDanger ? '#EF4444' : '#06C755' } : {}}
-                >
-                  <NavIcon d={item.icon} />
-                  <span className="flex-1">{item.label}</span>
-                  {item.href === '/notifications' && unansweredCount > 0 && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                        active ? 'bg-white text-rose-600' : 'bg-rose-500 text-white'
-                      }`}
-                    >
-                      {unansweredCount > 99 ? '99+' : unansweredCount}
-                    </span>
+        {menuSections.map((section, si) => {
+          const emphasized = 'emphasis' in section && section.emphasis
+          return (
+            <div key={si} className={emphasized ? 'mt-4 rounded-lg bg-gray-50/50 py-1.5' : undefined}>
+              {section.label && (
+                <div className={emphasized ? 'flex items-center gap-1.5 pt-1 pb-2 px-3' : 'pt-5 pb-2 px-3'}>
+                  {emphasized && (
+                    <span className="w-0.5 h-3.5 rounded-full shrink-0" style={{ backgroundColor: '#06C755' }} />
                   )}
-                </Link>
-              )
-            })}
-          </div>
-        ))}
+                  <p className={`text-[11px] font-semibold uppercase tracking-wider ${emphasized ? 'text-gray-900' : 'text-gray-400'}`}>
+                    {section.label}
+                  </p>
+                </div>
+              )}
+              {section.items.filter((item) => {
+                if (item.href === '/staff' && staffRole !== 'owner') return false
+                if (item.href === '/accounts' && staffRole === 'staff') return false
+                // 通知と紐づけ解消は owner / admin 限定 (spec §3)。押せないボタンではなく
+                // 非表示にする (紐づけの誤操作は通知の誤配に直結する)
+                if (item.href === '/juku/notifications' && staffRole === 'staff') return false
+                if (item.href === '/juku/links' && staffRole === 'staff') return false
+                return true
+              }).map((item) => {
+                const active = item.href === activeHref
+                const isDanger = 'danger' in item && item.danger
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                      active
+                        ? 'text-white'
+                        : isDanger
+                          ? 'text-red-500 hover:bg-red-50'
+                          : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                    }`}
+                    style={active ? { backgroundColor: isDanger ? '#EF4444' : '#06C755' } : {}}
+                  >
+                    <NavIcon d={item.icon} />
+                    <span className="flex-1">{item.label}</span>
+                    {item.href === '/notifications' && unansweredCount > 0 && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                          active ? 'bg-white text-rose-600' : 'bg-rose-500 text-white'
+                        }`}
+                      >
+                        {unansweredCount > 99 ? '99+' : unansweredCount}
+                      </span>
+                    )}
+                  </Link>
+                )
+              })}
+            </div>
+          )
+        })}
       </nav>
 
       {/* フッター */}

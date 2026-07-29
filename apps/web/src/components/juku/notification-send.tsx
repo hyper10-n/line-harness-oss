@@ -44,7 +44,7 @@ export function NotificationTestSend({
         type="button"
         disabled={disabled || sending || cooldown}
         onClick={onTest}
-        className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+        className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded-lg bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
       >
         {sending ? 'テスト送信中…' : cooldown ? '送信済み' : 'テスト送信する'}
       </button>
@@ -52,7 +52,7 @@ export function NotificationTestSend({
 
       {result && (
         <div className="text-xs">
-          <p className={result.testPassed ? 'text-emerald-800' : 'text-red-600'}>
+          <p className={result.testPassed ? 'text-green-800' : 'text-red-600'}>
             {result.testPassed
               ? `✓ ${result.at} テスト送信済み（${result.sent}名成功）`
               : `${result.at} テスト送信は成功しませんでした（成功 ${result.sent} / 失敗 ${result.failed}）`}
@@ -129,7 +129,7 @@ export function NotificationConfirmDialog({
             type="button"
             onClick={onConfirm}
             disabled={!ready}
-            className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+            className="px-4 py-2 min-h-[44px] text-sm font-medium text-white rounded bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
           >
             {sending ? '送信中…' : remaining > 0 ? `送信する (${remaining})` : '送信する'}
           </button>
@@ -177,7 +177,7 @@ export function SendResultPanel({
             <span
               className={
                 outcome.result === 'success'
-                  ? 'text-emerald-800'
+                  ? 'text-green-800'
                   : outcome.result === 'failed'
                     ? 'text-red-600'
                     : 'text-amber-700'
@@ -211,7 +211,7 @@ export function SendResultPanel({
               <>
                 <Link
                   href={`/chats?friend=${encodeURIComponent(outcome.friendId)}`}
-                  className="underline text-emerald-800"
+                  className="underline text-green-800"
                 >
                   個別トーク
                 </Link>
@@ -287,7 +287,7 @@ export function ActiveRunPanel({
         type="button"
         disabled={run.unresolved.length > 0 || busyId === run.id}
         onClick={onClose}
-        className="px-3 py-1.5 min-h-[44px] text-xs font-medium text-white rounded bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+        className="px-3 py-1.5 min-h-[44px] text-xs font-medium text-white rounded bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
       >
         この実行を終了する
       </button>

@@ -99,12 +99,43 @@ export function FlagBadges({ application }: { application: JukuBoardApplication 
 }
 
 /**
- * 診断セル (screens §1-5)。M2 は取り込み経路が未開通なので実データは「未」だが、
- * 連携が開通したときに列の幅・レイアウトが変わらないよう同じ形で描く。
+ * 診断セル (screens §1-5)。`未突合` バッジは §5 タブ 2 を応募起点モードで開く。
+ * staff にはバッジを出すがリンクにはしない (紐づけは owner / admin 限定)。
+ * 上位校・fitLabel・fitScore はここに出さない (§0-F)。
  */
-export function DiagnosisCell({ application }: { application: JukuBoardApplication }) {
+export function DiagnosisCell({
+  application,
+  canManage = false,
+}: {
+  application: JukuBoardApplication
+  canManage?: boolean
+}) {
   const diagnosis = application.diagnosis
-  if (!diagnosis) return <span className="text-gray-300 text-xs">未</span>
+  const unmatchedBadge =
+    application.unmatchedCandidateCount > 0 ? (
+      canManage ? (
+        <a
+          href={`/juku/links?cohort=${encodeURIComponent(application.cohort)}&application=${encodeURIComponent(application.id)}&tab=diagnosis`}
+          onClick={(e) => e.stopPropagation()}
+          className="inline-block px-1 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+        >
+          未突合
+        </a>
+      ) : (
+        <span className="inline-block px-1 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+          未突合
+        </span>
+      )
+    ) : null
+
+  if (!diagnosis) {
+    return (
+      <div className="text-xs leading-tight">
+        <span className="text-gray-300">未</span>
+        {unmatchedBadge && <div className="mt-0.5">{unmatchedBadge}</div>}
+      </div>
+    )
+  }
   return (
     <div className="text-xs leading-tight">
       <div className="flex items-center gap-1">
@@ -115,6 +146,7 @@ export function DiagnosisCell({ application }: { application: JukuBoardApplicati
         {formatDateTime(diagnosis.takenAt)}
         {diagnosis.total > 1 && ` +${diagnosis.total - 1}`}
       </div>
+      {unmatchedBadge && <div className="mt-0.5">{unmatchedBadge}</div>}
     </div>
   )
 }
@@ -124,9 +156,9 @@ export function DiagnosisCell({ application }: { application: JukuBoardApplicati
  * として出す — 解消操作は詳細パネルの通知記録から行う (screens §4-5)。
  */
 const NOTIFICATION_RESULT_MARK: Record<string, { mark: string; className: string }> = {
-  success: { mark: '✓', className: 'text-emerald-700' },
+  success: { mark: '✓', className: 'text-green-700' },
   failed: { mark: '✕', className: 'text-red-600' },
-  alt_contact: { mark: '代替', className: 'text-emerald-800' },
+  alt_contact: { mark: '代替', className: 'text-green-800' },
   unknown: { mark: '要確認', className: 'text-amber-600' },
   sending: { mark: '要確認', className: 'text-amber-600' },
 }
@@ -198,7 +230,7 @@ export function WaitlistOptCell({ value }: { value: string | null }) {
   return (
     <span
       title={value}
-      className={value === '希望する' ? 'text-emerald-700 font-bold' : 'text-gray-400'}
+      className={value === '希望する' ? 'text-green-700 font-bold' : 'text-gray-400'}
     >
       {value === '希望する' ? '○' : '✕'}
     </span>
@@ -206,6 +238,11 @@ export function WaitlistOptCell({ value }: { value: string | null }) {
 }
 
 // ─── 配席セレクタ (screens §1-6 C2) ──────────────────────────────────────────
+
+/** `月曜12:00〜13:15` → `月12:00`。狭い配席列でも選択中の曜日時刻まで読めるようにする */
+function shortWeekdayTime(weekdayTime: string): string {
+  return weekdayTime.replace('曜', '').replace(/[〜~-].*$/, '')
+}
 
 export function SeatSelect({
   application,
@@ -225,36 +262,45 @@ export function SeatSelect({
   const seated = isSeated(application.status)
   const currentRank = application.classCode ? choiceRank(application.classCode) : null
   const isOutOfChoice = Boolean(application.classCode) && currentRank === null
+  const current = classes.find((cls) => cls.code === application.classCode) ?? null
+
+  /** 列幅に収まる短縮ラベル。満席・超過は `4/4` `5/4超` で読み取れる */
+  const shortLabel = (cls: JukuClassStat): string => {
+    const rank = choiceRank(cls.code)
+    const choice = rank ? ` ${['①', '②', '③'][rank - 1] ?? `(${rank})`}` : ''
+    const over = cls.isOver ? '超' : ''
+    return `${cls.code} ${shortWeekdayTime(cls.weekdayTime)} ${cls.filled}/${cls.capacity}${over}${choice}`
+  }
+
+  /** 短縮で落とした情報 (時刻の終わり・満席/超過の語・希望順) はツールチップで補う */
+  const fullLabel = (cls: JukuClassStat): string => {
+    const rank = choiceRank(cls.code)
+    const fill = cls.isOver ? '（定員超過）' : cls.filled >= cls.capacity ? '（満席）' : ''
+    const choice = rank ? `｜第${rank}希望` : '｜希望外'
+    return `${cls.code}｜${cls.weekdayTime}｜${cls.filled}/${cls.capacity}${fill}${choice}`
+  }
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="space-y-0.5">
       <select
         value={application.classCode ?? ''}
         disabled={disabled}
+        title={current ? fullLabel(current) : '未配席'}
         onChange={(e) => onChange(e.target.value || null)}
         className="w-full text-xs border border-gray-300 rounded px-1 py-1 bg-white disabled:bg-gray-100 disabled:text-gray-400"
       >
         {/* 当選系は配席の解除ができない。外すには先に状態を変える (spec §7.4.2) */}
         <option value="" disabled={seated}>
-          —（未配席）
+          未配席
         </option>
-        {classes.map((cls) => {
-          const rank = choiceRank(cls.code)
-          const suffix = cls.isOver
-            ? ' 超過'
-            : cls.filled >= cls.capacity
-              ? ' 満席'
-              : ''
-          const choice = rank ? `  ← 第${rank}希望` : ''
-          return (
-            <option key={cls.code} value={cls.code}>
-              {`${cls.code}  ${cls.weekdayTime}  ${cls.filled}/${cls.capacity}${suffix}${choice}`}
-            </option>
-          )
-        })}
+        {classes.map((cls) => (
+          <option key={cls.code} value={cls.code} title={fullLabel(cls)}>
+            {shortLabel(cls)}
+          </option>
+        ))}
       </select>
       {isOutOfChoice && (
-        <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1 whitespace-nowrap">
+        <span className="block text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1">
           希望外
         </span>
       )}
@@ -462,7 +508,7 @@ export function StatusChangePopover({
               }}
               className={`w-full text-left px-2 py-1.5 rounded text-xs border transition-colors ${
                 selected === option.action
-                  ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                  ? 'border-[#06C755] bg-green-50 text-green-900'
                   : option.allowed
                     ? 'border-gray-200 hover:bg-gray-50 text-gray-700'
                     : 'border-gray-100 text-gray-300 cursor-not-allowed'
@@ -579,7 +625,7 @@ export function StatusChangePopover({
           <button
             onClick={submit}
             disabled={!canSubmit}
-            className="px-3 py-1 text-xs font-medium rounded text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+            className="px-3 py-1 text-xs font-medium rounded text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
           >
             {saving ? '保存中…' : '確定'}
           </button>

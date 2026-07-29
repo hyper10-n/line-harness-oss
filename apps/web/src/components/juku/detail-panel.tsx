@@ -16,6 +16,8 @@ import {
   WaitlistRankCell,
   type StatusChangeRequest,
 } from './cells'
+import { DiagnosisCard } from './diagnosis-card'
+import { splitDiagnosisHistory } from './diagnosis-logic'
 import {
   DETAIL_SECTIONS,
   FLAG_LABELS,
@@ -89,6 +91,7 @@ export default function ApplicantDetailPanel({
   const [flagDraft, setFlagDraft] = useState<'caution' | 'priority' | null>(null)
   const [flagReason, setFlagReason] = useState('')
   const [resolvingId, setResolvingId] = useState<string | null>(null)
+  const [linkingDiagnosisId, setLinkingDiagnosisId] = useState<string | null>(null)
   /** 候補検索の発行順。古い応答で新しい候補を上書きしないためのガード */
   const candidateSeq = useRef(0)
 
@@ -121,6 +124,49 @@ export default function ApplicantDetailPanel({
 
   const answers = detail?.answers ?? {}
   const locked = application.duplicateKind !== null
+  // 最新は superseded=false の 1 件。解除後は「過去受診だけが残る」状態になるので、
+  // 配列の先頭を最新として描かない (降格済みの結果を現行として見せてしまう)
+  const diagnosisHistory = splitDiagnosisHistory(detail?.diagnosis ?? [])
+
+  /** 診断の紐づけ・解除 (screens §2-3・§5-2)。owner / admin のみ・履歴に残る */
+  const linkDiagnosis = async (diagnosisId: string) => {
+    setLinkingDiagnosisId(diagnosisId)
+    setError(null)
+    try {
+      // パネルからの直接紐づけは「現在診断が無い」ときだけ出す (サーバーの
+      // canLinkCandidateDirectly と同条件)。差し替えは §5 の警告フローで行う
+      const res = await api.juku.diagnosis.link(diagnosisId, application.id, null)
+      if (!res.success) setError(res.error)
+      else {
+        await load()
+        onChanged()
+      }
+    } catch {
+      setError('診断結果を紐づけできませんでした')
+    } finally {
+      setLinkingDiagnosisId(null)
+    }
+  }
+
+  const unlinkDiagnosis = async (diagnosisId: string) => {
+    if (!confirm('この診断結果の紐づけを解除します。結果は未突合に戻ります。よろしいですか？')) {
+      return
+    }
+    setLinkingDiagnosisId(diagnosisId)
+    setError(null)
+    try {
+      const res = await api.juku.diagnosis.unlink(diagnosisId)
+      if (!res.success) setError(res.error)
+      else {
+        await load()
+        onChanged()
+      }
+    } catch {
+      setError('紐づけを解除できませんでした')
+    } finally {
+      setLinkingDiagnosisId(null)
+    }
+  }
 
   const saveNote = async () => {
     setSavingNote(true)
@@ -380,23 +426,66 @@ export default function ApplicantDetailPanel({
           </div>
         </section>
 
-        {/* 学校フィット診断 — 取り込み経路は M4 で開通する */}
+        {/* 学校フィット診断 (screens §2-3)。取り込み経路が未開通の間は全員「未」 */}
         <section>
           <h3 className="text-xs font-bold text-gray-500 mb-1.5">学校フィット診断</h3>
-          {detail && detail.diagnosis.length === 0 ? (
-            <p className="text-xs text-gray-400">まだ診断を受けていません</p>
+          {diagnosisHistory.current ? (
+            <DiagnosisCard
+              result={diagnosisHistory.current}
+              pastResults={diagnosisHistory.past}
+              canUnlink={canManage}
+              busy={linkingDiagnosisId !== null}
+              onUnlink={() => void unlinkDiagnosis(diagnosisHistory.current!.id)}
+            />
           ) : (
-            <div className="space-y-1">
-              {detail?.diagnosis.map((result) => (
-                <div key={result.id} className="border border-gray-200 rounded p-2 text-xs">
-                  <p className="text-gray-500">{formatDateTime(result.takenAt)}</p>
-                  <p className="text-gray-800">
-                    {typeof result.payload.typeName === 'string'
-                      ? result.payload.typeName
+            <div className="space-y-1.5">
+              <p className="text-xs text-gray-400">
+                {diagnosisHistory.past.length > 0
+                  ? `現在紐づいている診断はありません（過去受診 ${diagnosisHistory.past.length} 件）`
+                  : 'まだ診断を受けていません'}
+              </p>
+              {diagnosisHistory.past.map((past) => (
+                <p key={past.id} className="text-[10px] text-gray-400">
+                  過去受診 {formatDateTime(past.takenAt)}
+                </p>
+              ))}
+            </div>
+          )}
+
+          {/* 未突合の候補 (screens §2-3)。直接紐づけは候補 1 件 かつ 有効応募 1 件のときだけ */}
+          {detail && detail.diagnosisCandidates.length > 0 && (
+            <div className="mt-1.5 border border-amber-200 bg-amber-50 rounded p-2 space-y-1">
+              <p className="text-[11px] text-amber-800">
+                この方の診断結果かもしれない結果が {detail.diagnosisCandidates.length} 件あります
+              </p>
+              {detail.diagnosisCandidates.map((candidate) => (
+                <div key={candidate.id} className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-gray-700 truncate">
+                    {typeof candidate.payload.typeName === 'string'
+                      ? candidate.payload.typeName
                       : '診断結果'}
-                  </p>
+                    　{formatDateTime(candidate.takenAt)}
+                  </span>
+                  {canManage && detail.canLinkCandidateDirectly && (
+                    <button
+                      type="button"
+                      disabled={linkingDiagnosisId !== null}
+                      onClick={() => void linkDiagnosis(candidate.id)}
+                      className="shrink-0 px-2 py-1 rounded text-[11px] font-medium text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
+                    >
+                      この結果を紐づける
+                    </button>
+                  )}
                 </div>
               ))}
+              {canManage && !detail.canLinkCandidateDirectly && (
+                <a
+                  href={`/juku/links?cohort=${encodeURIComponent(application.cohort)}&application=${encodeURIComponent(application.id)}&tab=diagnosis`}
+                  className="text-[11px] underline text-green-800"
+                >
+                  紐づけ画面で確認する
+                </a>
+              )}
             </div>
           )}
         </section>
@@ -546,7 +635,7 @@ export default function ApplicantDetailPanel({
           <button
             onClick={saveNote}
             disabled={savingNote || locked}
-            className="mt-1 px-3 py-1 text-xs font-medium rounded text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+            className="mt-1 px-3 py-1 text-xs font-medium rounded text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
           >
             {savingNote ? '保存中…' : '保存'}
           </button>
@@ -677,7 +766,7 @@ export default function ApplicantDetailPanel({
             <button
               disabled={!flagReason.trim()}
               onClick={() => void addFlag(flagDraft)}
-              className="px-2 py-1 text-[11px] rounded text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+              className="px-2 py-1 text-[11px] rounded text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
             >
               付与
             </button>

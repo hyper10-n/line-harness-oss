@@ -283,6 +283,9 @@ export type JukuBoardApplication = {
   email: string | null
   phone: string | null
   childEntryYear: string | null
+  /** 紐づけ解消の候補行が別児童を見分けるのに使う (screens §5-2) */
+  childAge: string | null
+  childGender: string | null
   prepStatus: string[]
   prepStatusNote: string | null
   classChoices: (string | null)[]
@@ -303,6 +306,8 @@ export type JukuBoardApplication = {
     total: number
     linkKind: string | null
   } | null
+  /** この方の結果が未突合プールにいる件数 (screens §1-5 の `未突合` バッジ) */
+  unmatchedCandidateCount: number
   notifications: Array<{ type: string; result: string; createdAt: string }>
 }
 
@@ -393,19 +398,43 @@ export type JukuApplicationDetail = {
     altContactAt: string | null
     createdAt: string
   }>
-  diagnosis: Array<{
-    id: string
-    takenAt: string | null
-    payload: Record<string, unknown>
-    linkKind: string | null
-    superseded: boolean
-  }>
+  /** 最新 (superseded=false) + 過去受診。差し替えで降格した旧結果もここに残る */
+  diagnosis: JukuDiagnosisResultView[]
+  /** この方の LINE userId を持つ未突合の結果 (screens §2-3「未突合の候補あり」) */
+  diagnosisCandidates: JukuDiagnosisResultView[]
+  /** 候補 1 件 かつ この友だちの有効応募が 1 件のときだけパネル内で直接紐づけできる */
+  canLinkCandidateDirectly: boolean
   selectionFlags: Array<{
     kind: string
     reason: string | null
     actorName: string | null
     createdAt: string
   }>
+}
+
+// ─── 診断・紐づけ解消 (M4) ───
+
+/**
+ * 診断結果 1 件。`payload` は診断側サマリーの生 JSON で、**キー構成は I/F 合意
+ * (spec §12-2) 待ち**。画面はブロック単位のオプショナル描画で読む (screens §2-3)。
+ */
+export type JukuDiagnosisResultView = {
+  id: string
+  externalId: string
+  lineUserId: string | null
+  applicationId: string | null
+  takenAt: string | null
+  payload: Record<string, unknown>
+  receivedAt: string
+  linkKind: string | null
+  superseded: boolean
+  archived: boolean
+}
+
+/** 未突合プールの 1 件。LINE userId から解決した友だちを併記する */
+export type JukuUnmatchedDiagnosis = JukuDiagnosisResultView & {
+  friendId: string | null
+  friendDisplayName: string | null
 }
 
 // ─── 通知 (M3) ───
@@ -1857,8 +1886,7 @@ export const api = {
     },
   },
 
-  // ─── 志望校選び塾 CRM (M2: 選考ボード + 配席 / M3: 当落通知) ───
-  // 診断・紐づけ解消 (M4) の名前空間はそのマイルストーンで足す。
+  // ─── 志望校選び塾 CRM (M2: 選考ボード + 配席 / M3: 当落通知 / M4: 診断) ───
   juku: {
     applications: {
       list: (params: JukuBoardParams = {}) => {
@@ -1995,6 +2023,44 @@ export const api = {
           `/api/juku/notifications/runs/${runId}/close`,
           { method: 'POST', body: JSON.stringify({}) },
         ),
+    },
+    /** 紐づけ解消 (UC5)。すべて owner/admin 限定 — 誤紐づけは通知の誤配に直結する */
+    diagnosis: {
+      unmatched: (archived = false) =>
+        fetchApi<ApiResponse<{ archived: boolean; results: JukuUnmatchedDiagnosis[] }>>(
+          `/api/juku/diagnosis/unmatched${archived ? '?archived=1' : ''}`,
+        ),
+      /**
+       * `expectedCurrentDiagnosisId` は必須 (現在診断なしと認識しているなら null)。
+       * 画面が差し替え警告を出した時点の認識をサーバーが検証し、ずれていれば 409。
+       */
+      link: (
+        id: string,
+        applicationId: string,
+        expectedCurrentDiagnosisId: string | null,
+      ) =>
+        jukuWrite<{ diagnosis: JukuDiagnosisResultView | null; replaced: boolean }>(
+          `/api/juku/diagnosis/${id}/link`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ applicationId, expectedCurrentDiagnosisId }),
+          },
+        ),
+      unlink: (id: string) =>
+        jukuWrite<{ diagnosis: JukuDiagnosisResultView | null }>(
+          `/api/juku/diagnosis/${id}/unlink`,
+          { method: 'POST', body: JSON.stringify({}) },
+        ),
+      archive: (id: string) =>
+        jukuWrite<{ id: string; archived: boolean }>(`/api/juku/diagnosis/${id}/archive`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }),
+      unarchive: (id: string) =>
+        jukuWrite<{ id: string; archived: boolean }>(`/api/juku/diagnosis/${id}/unarchive`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }),
     },
     formSettings: {
       save: (body: {

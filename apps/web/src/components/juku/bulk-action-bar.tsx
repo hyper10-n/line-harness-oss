@@ -87,7 +87,7 @@ export default function BulkActionBar({
                   onClick={() =>
                     onRun(action, action === 'reject' ? rejectionReason : undefined)
                   }
-                  className="px-3 py-1.5 text-xs font-medium rounded text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300"
+                  className="px-3 py-1.5 text-xs font-medium rounded text-white bg-[#06C755] hover:bg-[#05B34C] disabled:bg-gray-300"
                 >
                   {label}
                 </button>

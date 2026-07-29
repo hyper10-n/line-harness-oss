@@ -213,7 +213,7 @@ function MultiSelect({
     <details className="relative">
       <summary
         className={`${selectClass} cursor-pointer list-none whitespace-nowrap ${
-          selected.length > 0 ? 'border-emerald-700 text-emerald-800' : ''
+          selected.length > 0 ? 'border-[#06C755] text-green-800' : ''
         }`}
       >
         {label}

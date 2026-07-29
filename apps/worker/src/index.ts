@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { LineClient } from '@line-crm/line-sdk';
 import {
+  deleteJukuDraftsForClosedForms,
   getLineAccounts,
   getTrafficPoolBySlug,
   getTrafficPoolById,
@@ -22,6 +23,7 @@ import { processDueReminders } from './services/booking-reminders.js';
 import { runExpirer } from './services/booking-expirer.js';
 import { processDueEventReminders } from './services/event-booking-reminders.js';
 import { runEventBookingExpirer } from './services/event-booking-expirer.js';
+import { syncJukuDiagnosis } from './services/juku-diagnosis-sync.js';
 import { sendEventBookingNotification } from './services/event-booking-notifier.js';
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
@@ -957,6 +959,29 @@ async function scheduled(
       );
     } catch (e) {
       console.error('event-booking-expirer error:', e);
+    }
+  }
+
+  // 志望校選び塾 — 診断突合 (§7 判断 #6) と閉鎖フォームの draft 削除 (判断 #8)。
+  // 診断側の I/F は合意待ちで adapter が未開通のため、通常は skipped=true で
+  // 何も触らない (連携状態のキーも作らない — 作ると画面が「連携停止中」を出す)。
+  if (event.cron === '0 */6 * * *') {
+    try {
+      const result = await syncJukuDiagnosis(env.DB, env);
+      if (!result.skipped) {
+        console.log(
+          `[juku-diagnosis-sync] fetched=${result.fetched} created=${result.created} auto_linked=${result.autoLinked}`,
+        );
+      }
+    } catch (e) {
+      console.error('juku-diagnosis-sync error:', e);
+    }
+
+    try {
+      const { deleted } = await deleteJukuDraftsForClosedForms(env.DB);
+      if (deleted > 0) console.log(`[juku-draft-purge] deleted=${deleted}`);
+    } catch (e) {
+      console.error('juku-draft-purge error:', e);
     }
   }
 
