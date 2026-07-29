@@ -297,6 +297,17 @@ export async function getFormSubmissionByIdempotencyKey(
     .first<FormSubmission>();
 }
 
+/** 受付処理の再実行 (§4.4 intake/retry) は submission を起点に材料を組み直す */
+export async function getFormSubmissionById(
+  db: D1Database,
+  id: string,
+): Promise<FormSubmission | null> {
+  return db
+    .prepare(`SELECT * FROM form_submissions WHERE id = ?`)
+    .bind(id)
+    .first<FormSubmission>();
+}
+
 export interface CreateFormSubmissionInput {
   formId: string;
   friendId?: string | null;

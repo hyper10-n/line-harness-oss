@@ -103,7 +103,13 @@ function isEngagementGateUrl(rawUrl: string | null, xHarnessUrl?: string): boole
   }
 }
 
-function serializePublicForm(row: DbForm, xHarnessUrl?: string) {
+// jukuSettings は juku_form_settings に登録があるフォームでだけ渡す。
+// 未登録フォームの応答に isOpen を生やさない (公開ペイロードの後方互換)
+function serializePublicForm(
+  row: DbForm,
+  xHarnessUrl?: string,
+  jukuSettings?: JukuFormSettingsRow | null,
+) {
   const rawUrl = row.on_submit_webhook_url;
   const isGate = isEngagementGateUrl(rawUrl, xHarnessUrl);
   let webhookUrl: string | null = null;
@@ -133,6 +139,9 @@ function serializePublicForm(row: DbForm, xHarnessUrl?: string) {
     ...(isGate && row.on_submit_webhook_headers
       ? { onSubmitWebhookHeaders: row.on_submit_webhook_headers }
       : {}),
+    // 締切 (受付停止) をクライアントが入力前に知るための値。46 項目を
+    // 埋めきってから送信時 403 で初めて締切を知る、を避ける
+    ...(jukuSettings ? { isOpen: Boolean(jukuSettings.is_open) } : {}),
   };
 }
 
@@ -178,9 +187,13 @@ forms.get('/api/forms/:id', async (c) => {
     // ここで任意検証する。認証済み (SDK / MCP / 管理画面) は全フィールド、
     // 無認証 (LIFF 公開取得) は絞った形を返す
     const { staff } = await resolveStaffAuth(c);
+    if (staff) {
+      return c.json({ success: true, data: serializeForm(form) });
+    }
+    const jukuSettings = await getJukuFormSettings(c.env.DB, id);
     return c.json({
       success: true,
-      data: staff ? serializeForm(form) : serializePublicForm(form, c.env.X_HARNESS_URL),
+      data: serializePublicForm(form, c.env.X_HARNESS_URL, jukuSettings),
     });
   } catch (err) {
     console.error('GET /api/forms/:id error:', err);

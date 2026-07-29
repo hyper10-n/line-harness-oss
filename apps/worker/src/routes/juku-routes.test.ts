@@ -25,6 +25,9 @@ const state = {
   submissionCount: 0,
   verifiedUserId: null as string | null,
   formActive: true,
+  application: null as Record<string, unknown> | null,
+  transitionApplied: true,
+  lastTransition: null as Record<string, unknown> | null,
   friends: [{ id: 'friend-1', line_user_id: 'U1', line_account_id: 'acc-1', display_name: '高木' }],
   upsertError: null as Error | null,
 };
@@ -99,6 +102,10 @@ vi.mock('@line-crm/db', async (importOriginal) => {
       id === 'acc-1' ? { id: 'acc-1', channel_access_token: 'token' } : null,
     ),
     getJukuFormSettings: vi.fn(async () => state.settings),
+    // 配席の値域検証がクラスマスタを引く
+    listJukuClasses: vi.fn(async () => [
+      { cohort: '202610', code: 'A1', weekday_time: '月曜12:00', schedule: '10/5', capacity: 4 },
+    ]),
     // UPDATE 文の WHERE 条件 (同一性が変わらない OR 応募ゼロ) をそのまま写す
     upsertJukuFormSettings: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
       if (state.upsertError) throw state.upsertError;
@@ -173,6 +180,21 @@ vi.mock('@line-crm/db', async (importOriginal) => {
         return row;
       },
     ),
+    getJukuApplicationWithAnswers: vi.fn(async () => state.application),
+    applyJukuTransition: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
+      state.lastTransition = input;
+      if (state.transitionApplied && state.application) {
+        state.application = {
+          ...state.application,
+          status: input.toStatus,
+          rev: 'rev-next',
+          class_code: (input.effects as Record<string, boolean>).setClassCode
+            ? input.classCode
+            : state.application.class_code,
+        };
+      }
+      return { applied: state.transitionApplied };
+    }),
     getJukuFormDraft: vi.fn(async (_db: unknown, formId: string, lineUserId: string) =>
       state.drafts.find((d) => d.form_id === formId && d.line_user_id === lineUserId) ?? null,
     ),
@@ -252,6 +274,9 @@ beforeEach(() => {
   state.verifiedUserId = 'U1';
   state.formActive = true;
   state.upsertError = null;
+  state.application = null;
+  state.transitionApplied = true;
+  state.lastTransition = null;
   runJukuIntakeMock.mockClear();
   vi.mocked(db.createFormSubmission).mockClear();
 });
@@ -666,5 +691,210 @@ describe('POST /api/forms/:id/submit — juku 未登録フォームの回帰', (
     expect((await submit({ data: { q1: '2 回目' } }, {}, 'form-legacy')).status).toBe(201);
     expect(state.submissions).toHaveLength(2);
     expect(state.submissions.every((s) => s.idempotency_key === null)).toBe(true);
+  });
+});
+
+
+// ─── 遷移 API (§4.1 / §4.2) ─────────────────────────────────────────────────
+
+function makeApplication(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'app-1',
+    line_account_id: 'acc-1',
+    cohort: '202610',
+    round: 1,
+    form_submission_id: 'sub-1',
+    friend_id: 'friend-1',
+    status: 'screening',
+    rejection_reason: null,
+    class_code: null,
+    waitlist_rank: null,
+    duplicate_cleared: 0,
+    rev: 'rev-1',
+    confirmation_status: 'sent',
+    answers: JSON.stringify({ waitlist_opt: '希望する' }),
+    ...overrides,
+  };
+}
+
+function transition(
+  body: Record<string, unknown>,
+  role: 'owner' | 'admin' | 'staff' = 'staff',
+) {
+  return app(role).request(
+    '/api/juku/applications/app-1/transition',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    env,
+  );
+}
+
+describe('GET /api/juku/transitions/:id', () => {
+  test('存在しない応募は 404 になるべき', async () => {
+    state.application = null;
+    const res = await app().request('/api/juku/transitions/app-1', {}, env);
+    expect(res.status).toBe(404);
+  });
+
+  test('選考中の許可遷移を返すべき', async () => {
+    state.application = makeApplication();
+    const res = await app().request('/api/juku/transitions/app-1', {}, env);
+    const body = (await res.json()) as {
+      data: { transitions: Array<{ action: string; to: string; allowed: boolean }> };
+    };
+    const actions = body.data.transitions.map((t) => t.action).sort();
+    expect(actions).toEqual(['accept', 'reject', 'waitlist', 'withdraw']);
+  });
+
+  test('当選と落選には必要な入力が示されるべき', async () => {
+    state.application = makeApplication();
+    const res = await app().request('/api/juku/transitions/app-1', {}, env);
+    const body = (await res.json()) as {
+      data: { transitions: Array<Record<string, unknown>> };
+    };
+    const accept = body.data.transitions.find((t) => t.action === 'accept')!;
+    const reject = body.data.transitions.find((t) => t.action === 'reject')!;
+    expect(accept.requiresClassCode).toBe(true);
+    expect(reject.requiresRejectionReason).toBe(true);
+  });
+
+  test('補欠を希望しない応募は補欠化を選べないべき', async () => {
+    state.application = makeApplication({
+      answers: JSON.stringify({ waitlist_opt: '希望しない' }),
+    });
+    const res = await app().request('/api/juku/transitions/app-1', {}, env);
+    const body = (await res.json()) as {
+      data: { transitions: Array<Record<string, unknown>> };
+    };
+    const waitlist = body.data.transitions.find((t) => t.action === 'waitlist')!;
+    expect(waitlist.allowed).toBe(false);
+    expect(waitlist.blockedReason).toContain('希望しない');
+  });
+
+  test('終端状態では選べる遷移が無いべき', async () => {
+    state.application = makeApplication({ status: 'withdrawn' });
+    const res = await app().request('/api/juku/transitions/app-1', {}, env);
+    const body = (await res.json()) as { data: { transitions: unknown[] } };
+    expect(body.data.transitions).toEqual([]);
+  });
+});
+
+describe('POST /api/juku/applications/:id/transition', () => {
+  test('expectedRev が無ければ 400 になるべき', async () => {
+    state.application = makeApplication();
+    const res = await transition({ action: 'screen' });
+    expect(res.status).toBe(400);
+  });
+
+  test('staff でも通常遷移は実行できるべき', async () => {
+    state.application = makeApplication({ status: 'applied' });
+    const res = await transition({ action: 'screen', expectedRev: 'rev-1' });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: { status: string } };
+    expect(body.data.status).toBe('screening');
+  });
+
+  test('定義外の遷移は 400 で拒否すべき', async () => {
+    state.application = makeApplication({ status: 'rejected' });
+    const res = await transition({ action: 'accept', expectedRev: 'rev-1', classCode: 'A1' });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { code: string };
+    expect(body.code).toBe('invalid_transition');
+  });
+
+  test('当選は配席が無ければ 400 になるべき', async () => {
+    state.application = makeApplication();
+    const res = await transition({ action: 'accept', expectedRev: 'rev-1' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code: string }).code).toBe('seat_required');
+  });
+
+  test('落選は理由区分が無ければ 400 になるべき', async () => {
+    state.application = makeApplication();
+    const res = await transition({ action: 'reject', expectedRev: 'rev-1' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code: string }).code).toBe('rejection_reason_required');
+  });
+
+  test('補欠を希望しない応募の補欠化は 400 で拒否すべき', async () => {
+    state.application = makeApplication({
+      answers: JSON.stringify({ waitlist_opt: '希望しない' }),
+    });
+    const res = await transition({ action: 'waitlist', expectedRev: 'rev-1' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code: string }).code).toBe('waitlist_opt_out');
+  });
+
+  test('配席つきの当選は付随処理を伴って適用されるべき', async () => {
+    state.application = makeApplication();
+    const res = await transition({ action: 'accept', expectedRev: 'rev-1', classCode: 'A1' });
+    expect(res.status).toBe(200);
+    expect(state.lastTransition).toMatchObject({
+      toStatus: 'accepted',
+      classCode: 'A1',
+      effects: expect.objectContaining({ setClassCode: true }),
+    });
+  });
+
+  test('楽観競合は 409 で最新状態を返すべき', async () => {
+    state.application = makeApplication({ status: 'applied' });
+    state.transitionApplied = false;
+    const res = await transition({ action: 'screen', expectedRev: 'stale' });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { code: string; data: { status: string } };
+    expect(body.code).toBe('conflict');
+    expect(body.data.status).toBe('applied');
+  });
+
+  describe('任意遷移 (adminTarget)', () => {
+    test('staff は実行できないべき', async () => {
+      state.application = makeApplication({ status: 'rejected' });
+      const res = await transition(
+        { adminTarget: 'screening', reason: '選考やり直し', expectedRev: 'rev-1' },
+        'staff',
+      );
+      expect(res.status).toBe(403);
+    });
+
+    test('owner は遷移表をバイパスできるべき', async () => {
+      state.application = makeApplication({ status: 'rejected' });
+      const res = await transition(
+        { adminTarget: 'screening', reason: '選考やり直し', expectedRev: 'rev-1' },
+        'owner',
+      );
+      expect(res.status).toBe(200);
+      expect(state.lastTransition).toMatchObject({ toStatus: 'screening', reason: '選考やり直し' });
+    });
+
+    test('理由が無ければ 400 になるべき', async () => {
+      state.application = makeApplication({ status: 'rejected' });
+      const res = await transition(
+        { adminTarget: 'screening', expectedRev: 'rev-1' },
+        'owner',
+      );
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { code: string }).code).toBe('reason_required');
+    });
+
+    test('バイパスしても配席・落選理由のガードは維持すべき', async () => {
+      state.application = makeApplication({ status: 'rejected' });
+      const noSeat = await transition(
+        { adminTarget: 'accepted', reason: 'やり直し', expectedRev: 'rev-1' },
+        'owner',
+      );
+      expect(((await noSeat.json()) as { code: string }).code).toBe('seat_required');
+
+      state.application = makeApplication({ status: 'confirmed' });
+      const noReason = await transition(
+        { adminTarget: 'rejected', reason: '誤操作の回復', expectedRev: 'rev-1' },
+        'owner',
+      );
+      expect(((await noReason.json()) as { code: string }).code).toBe(
+        'rejection_reason_required',
+      );
+    });
   });
 });

@@ -72,6 +72,11 @@ interface FormDef {
   onSubmitWebhookFailMessage?: string | null;
   onSubmitMessageContent?: string | null;
   ogTitle?: string | null;
+  /**
+   * juku 応募フォームだけに付く受付状態。未登録フォームでは undefined なので、
+   * `=== false` で判定して既存フォームの挙動を変えない
+   */
+  isOpen?: boolean;
 }
 
 interface XFollowerSuggestion {
@@ -874,11 +879,127 @@ function takeIdempotencyKey(formId: string): string {
   }
 }
 
+/** 採番せずに保持中のキーだけを読む (復元試行用) */
+function peekIdempotencyKey(formId: string): string | null {
+  try {
+    return sessionStorage.getItem(`${IDEMPOTENCY_STORAGE_PREFIX}${formId}`);
+  } catch {
+    return null;
+  }
+}
+
 function clearIdempotencyKey(formId: string): void {
   try {
     sessionStorage.removeItem(`${IDEMPOTENCY_STORAGE_PREFIX}${formId}`);
   } catch {
     /* silent */
+  }
+}
+
+/** 締切案内。入力前に見せるので、46 項目を埋めさせてから 403 にしない */
+function renderClosedNotice(): void {
+  const app = getApp();
+  app.innerHTML = `
+    <div class="form-page">
+      <div class="card" style="text-align:center;padding:40px 20px;">
+        <h2 style="font-size:18px;color:#333;margin-bottom:12px;">応募の受付は終了しました</h2>
+        <p style="font-size:14px;color:#666;line-height:1.8;">
+          お問い合わせは公式アカウントのトークからご連絡ください。
+        </p>
+      </div>
+    </div>
+  `;
+}
+
+/** 先行処理の完了待ち (409 + Retry-After が続いているあいだの表示) */
+function renderRecoveryWaiting(): void {
+  const app = getApp();
+  app.innerHTML = `
+    <div class="form-page">
+      <div class="card" style="text-align:center;padding:40px 20px;">
+        <div class="loading-spinner"></div>
+        <p style="margin-top:12px;color:#718096;">処理中です。このまましばらくお待ちください</p>
+      </div>
+    </div>
+  `;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Retry-After 秒。数値でなければ既定 3 秒 */
+function retryAfterSeconds(res: Response): number {
+  const raw = Number(res.headers.get('Retry-After'));
+  return Number.isFinite(raw) && raw > 0 ? raw : 3;
+}
+
+/**
+ * 締切後に保留中の Idempotency-Key があるときの復元試行。
+ *
+ * サーバーの照合 (②) は is_open を再評価しないので、締切がゲートするのは
+ * claim の取得だけで、取得済み claim の完了は締切後も成立する。したがって
+ * draft の有無に関わらず必ず同キーで再 POST する — 保存済み応答・申込の復元は
+ * 本文に依らないため、送信成功で draft が消えたあと応答だけ失ったケースも
+ * 201 で復元される。
+ *
+ * 終端は再 POST の応答で全数定義する:
+ *   201                  → 復元成立 (完了画面・キー破棄)
+ *   409 (Retry-After 有) → 先行処理が実行中。待って再試行 (キー保持)
+ *   409 (Retry-After 無) → 条件不一致のキー衝突。試行完了 (キー破棄)
+ *   400                  → claim のみ + 回答再構成不能。試行完了 (キー破棄)
+ *   403                  → claim 自体が無い = 送信が締切前に到達していない
+ * 戻り値 true = 復元して完了画面まで描画済み。
+ */
+async function attemptClosedFormRecovery(): Promise<boolean> {
+  const { formDef } = state;
+  if (!formDef) return false;
+
+  const idempotencyKey = peekIdempotencyKey(formDef.id);
+  if (!idempotencyKey) return false;
+
+  // 本文は復元できれば draft の回答、できなければ空でよい
+  await loadDraft();
+
+  for (let attempt = 1; ; attempt++) {
+    let res: Response;
+    try {
+      res = await apiCall(`/api/forms/${formDef.id}/submit`, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Idempotency-Key': idempotencyKey },
+        body: JSON.stringify({ data: state.answers }),
+      });
+    } catch {
+      // 通信断。キーは保持したまま復元を諦め、締切案内に落とす
+      return false;
+    }
+
+    if (res.ok) {
+      clearIdempotencyKey(formDef.id);
+      renderSuccess();
+      return true;
+    }
+
+    if (res.status === 409 && res.headers.get('Retry-After')) {
+      // 先行 invocation が生きていれば本処理はサーバー側で完結し、受付確認 push が
+      // 本人への完了通知になる。ウィンドウを開いたままなら必ず終端に到達する
+      if (attempt >= 5) renderRecoveryWaiting();
+      const base = retryAfterSeconds(res);
+      const waitSec = attempt < 5 ? base : Math.min(30, base * (attempt - 3));
+      await sleep(waitSec * 1000);
+      continue;
+    }
+
+    // 終端は 400 / 403 / 衝突 409 の 3 つだけ。「検証エラー = 試行完了」の
+    // 既存キー規則どおりキーを破棄する
+    if (res.status === 400 || res.status === 403 || res.status === 409) {
+      clearIdempotencyKey(formDef.id);
+      return false;
+    }
+
+    // 5xx 等の一時障害はここに来る。キーを捨てると復元の入口ごと失われ、
+    // 受付済みの応募を二度と拾えなくなるので保持したまま諦める
+    return false;
   }
 }
 
@@ -1639,12 +1760,16 @@ export async function initForm(formId: string | null): Promise<void> {
       return;
     }
 
+    state.formDef = json.data;
+
+    // フォーム無効化は入力を止めるゲートだが、受付済み送信の完了はそれとは別。
+    // 保留中の Idempotency-Key があるなら、無効化の案内より先に復元を試みる
+    // (無効化と応答喪失が重なったとき、復元の入口に到達できなくなるのを防ぐ)
     if (!json.data.isActive) {
+      if (await attemptClosedFormRecovery()) return;
       renderFormError('このフォームは現在受付を停止しています');
       return;
     }
-
-    state.formDef = json.data;
 
     // section を含むフォーム (juku 応募フォーム) は段階表示 + ドラフト再開に切り替える。
     // section が無ければ従来の 1 ページ / X Harness 2 ページ描画のまま
@@ -1675,6 +1800,15 @@ export async function initForm(formId: string | null): Promise<void> {
     const refParam = urlParams.get('ref');
     if (refParam) {
       state.refTrackedLinkId = refParam;
+    }
+
+    // 締切 (受付停止) は入力前に知らせる。ただし保留中の Idempotency-Key が
+    // あるときは締切案内より先に再送復元を試みる — 受付済み送信の完了は
+    // 締切後も成立するため (isOpen は juku 登録フォームにだけ付く)
+    if (json.data.isOpen === false) {
+      if (await attemptClosedFormRecovery()) return;
+      renderClosedNotice();
+      return;
     }
 
     if (state.sections.length > 0) {

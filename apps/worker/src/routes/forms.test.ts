@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, test, beforeEach, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '../index.js';
 
@@ -45,12 +45,15 @@ const EVIL_GATE_LOOKALIKE_ROW = {
 };
 
 let currentRow: Record<string, unknown> = GAS_FORM_ROW;
+// juku_form_settings の登録有無。未登録 (null) が既存フォームの既定
+let currentJukuSettings: Record<string, unknown> | null = null;
 
 vi.mock('@line-crm/db', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@line-crm/db')>();
   return {
     ...actual,
     getFormById: vi.fn(async () => currentRow),
+    getJukuFormSettings: vi.fn(async () => currentJukuSettings),
     updateForm: vi.fn(async () => currentRow),
     createForm: vi.fn(async () => currentRow),
     deleteForm: vi.fn(async () => undefined),
@@ -67,6 +70,10 @@ const db = await import('@line-crm/db');
 // 変更系は requireRole('owner','admin') を通るので、authMiddleware が本番で
 // 設定する staff を差し込む (公開 GET は Authorization ヘッダ由来の
 // resolveStaffAuth を見るため、この変数の影響を受けない)
+beforeEach(() => {
+  currentJukuSettings = null;
+});
+
 function app(role: 'owner' | 'admin' | 'staff' = 'owner') {
   const a = new Hono<Env>();
   a.use('*', async (c, next) => {
@@ -107,6 +114,7 @@ describe('GET /api/forms/:id (public serializer)', () => {
 
   test('every field the LIFF client reads is present in the public payload', async () => {
     currentRow = GAS_FORM_ROW;
+    currentJukuSettings = null;
     const { res, body } = await getForm('form-1');
     expect(res.status).toBe(200);
     for (const key of CLIENT_READ_FIELDS) {
@@ -178,6 +186,36 @@ describe('GET /api/forms/:id (public serializer)', () => {
     expect(body.data.onSubmitWebhookUrl).toBe(
       'https://script.google.com/macros/s/SECRET_DEPLOY_ID/exec',
     );
+  });
+
+  describe('isOpen (締切後 UX 追補)', () => {
+    test('juku 未登録フォームの応答に isOpen を生やさないべき (後方互換)', async () => {
+      currentRow = GAS_FORM_ROW;
+      currentJukuSettings = null;
+      const { body } = await getForm('form-1');
+      expect('isOpen' in body.data).toBe(false);
+    });
+
+    test('juku 登録フォームは受付中なら isOpen=true を返すべき', async () => {
+      currentRow = GAS_FORM_ROW;
+      currentJukuSettings = { form_id: 'form-1', is_open: 1, cohort: '202610', round: 1 };
+      const { body } = await getForm('form-1');
+      expect(body.data.isOpen).toBe(true);
+    });
+
+    test('締切後は isOpen=false を返し、入力前に締切を判定できるべき', async () => {
+      currentRow = GAS_FORM_ROW;
+      currentJukuSettings = { form_id: 'form-1', is_open: 0, cohort: '202610', round: 1 };
+      const { body } = await getForm('form-1');
+      expect(body.data.isOpen).toBe(false);
+    });
+
+    test('認証済み応答 (serializeForm) の形は変えないべき', async () => {
+      currentRow = GAS_FORM_ROW;
+      currentJukuSettings = { form_id: 'form-1', is_open: 0, cohort: '202610', round: 1 };
+      const { body } = await getForm('form-1', { Authorization: 'Bearer staff-key' });
+      expect('isOpen' in body.data).toBe(false);
+    });
   });
 
   test('invalid token falls back to the public shape (no secret leak)', async () => {

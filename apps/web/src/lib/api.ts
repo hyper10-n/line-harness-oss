@@ -166,6 +166,312 @@ export type FriendListItem = FriendWithTags & Partial<{
   handled: boolean
 }>
 
+/**
+ * juku の書き込み系専用の fetch。`fetchApi` は res.ok でない時点で throw するので、
+ * サーバーが返す `code`(conflict / seat_required 等)・最新状態・一括操作の内訳に
+ * 一切到達できない。選考の書き込みはその分岐が UI の仕様そのものなので、
+ * ステータスに関わらずボディを読んで返す。
+ *
+ * 既存の `fetchApi` は他画面が「throw = 失敗」に依存しているため変更しない。
+ */
+export type JukuWriteResult<T> =
+  | { success: true; data: T; status: number; warnings?: string[] }
+  | {
+      success: false
+      error: string
+      /** サーバーが付ける機械可読な理由 (conflict / seat_required / duplicate_locked 等) */
+      code?: string
+      /** 409 では最新状態、一括では適用済み・競合・未適用の内訳が入る */
+      data?: unknown
+      status: number
+    }
+
+async function jukuWrite<T>(path: string, options: RequestInit): Promise<JukuWriteResult<T>> {
+  const method = (options.method ?? 'GET').toUpperCase()
+  const csrfHeaders: Record<string, string> = {}
+  if (MUTATING_METHODS.has(method)) {
+    const token = getCsrfToken()
+    if (token) csrfHeaders['X-CSRF-Token'] = token
+  }
+
+  let res: Response
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      ...options,
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', ...csrfHeaders, ...options.headers },
+    })
+  } catch {
+    return { success: false, error: '通信に失敗しました', status: 0 }
+  }
+
+  let body: Record<string, unknown> = {}
+  try {
+    body = (await res.json()) as Record<string, unknown>
+  } catch {
+    // ボディが無い / JSON でない (502 等)。ステータスだけで判断する
+  }
+
+  if (res.ok && body.success === true) {
+    return {
+      success: true,
+      data: body.data as T,
+      status: res.status,
+      warnings: Array.isArray(body.warnings) ? (body.warnings as string[]) : undefined,
+    }
+  }
+  return {
+    success: false,
+    error: typeof body.error === 'string' ? body.error : `保存できませんでした (${res.status})`,
+    code: typeof body.code === 'string' ? body.code : undefined,
+    data: body.data,
+    status: res.status,
+  }
+}
+
+// ─── 志望校選び塾 CRM (M2) ───
+// worker の routes/juku.ts が返す射影。@line-crm/shared の型は D1 の行に 1:1
+// 対応する形なので、一覧が返す派生値 (抜粋・特記の判定結果・充足数) は別に持つ。
+
+export type JukuStatus =
+  | 'applied'
+  | 'screening'
+  | 'accepted'
+  | 'confirmed'
+  | 'waitlisted'
+  | 'rejected'
+  | 'promoted'
+  | 'withdrawn'
+
+export type JukuTransitionAction =
+  | 'screen'
+  | 'accept'
+  | 'waitlist'
+  | 'reject'
+  | 'promote'
+  | 'confirm'
+  | 'withdraw'
+
+export type JukuRejectionReasonCode = 'slot' | 'mismatch' | 'other'
+export type JukuFlagKind = 'caution' | 'priority'
+
+export type JukuBoardApplication = {
+  id: string
+  cohort: string
+  round: number
+  lineAccountId: string
+  status: JukuStatus
+  classCode: string | null
+  waitlistRank: number | null
+  rejectionReason: JukuRejectionReasonCode | null
+  note: string | null
+  rev: string
+  duplicateOf: string | null
+  duplicateKind: 'old' | 'new' | null
+  duplicateCleared: boolean
+  promotionDeadline: string | null
+  integrityError: string | null
+  confirmationStatus: string
+  friendId: string | null
+  friendDisplayName: string | null
+  friendIsFollowing: boolean | null
+  submittedAt: string
+  createdAt: string
+  updatedAt: string
+  applicantName: string | null
+  furigana: string | null
+  email: string | null
+  phone: string | null
+  childEntryYear: string | null
+  prepStatus: string[]
+  prepStatusNote: string | null
+  classChoices: (string | null)[]
+  busTour: string | null
+  waitlistOpt: string | null
+  motivationExcerpt: string | null
+  motivationTruncated: boolean
+  longAnswerLength: number
+  industryCheck: string | null
+  isIndustryFlagged: boolean
+  isWebinarUnwatched: boolean
+  selectionFlags: string[]
+  diagnosis: {
+    id: string
+    takenAt: string | null
+    typeName: string | null
+    hasQualityFlag: boolean
+    total: number
+    linkKind: string | null
+  } | null
+  notifications: Array<{ type: string; result: string; createdAt: string }>
+}
+
+export type JukuClassStat = {
+  cohort: string
+  code: string
+  weekdayTime: string
+  schedule: string
+  capacity: number
+  /** 当選系 3 状態の配席数 (仮置きは含まない) */
+  filled: number
+  /** 当選系以外の状態で配席だけある人数 */
+  provisional: number
+  emptySeats: number
+  isOver: boolean
+  firstChoicePending: number
+}
+
+export type JukuBoardSummary = {
+  total: number
+  statuses: Record<string, number>
+  unlinkedCount: number
+  integrityCount: number
+  waitlistCount: number
+  /** 期内の実際の最大補欠順位。重複(旧) も梯子の段を占めるので件数とは一致しない */
+  maxWaitlistRank: number
+  emptySeats: number
+  overCapacityClasses: string[]
+  unmatchedDiagnosisCount: number
+}
+
+export type JukuBoardResponse = {
+  cohort: string
+  cohorts: string[]
+  round: number | null
+  applications: JukuBoardApplication[]
+  /** 表示スコープの件数 (フィルタ適用前) */
+  total: number
+  filtered: number
+  classes: JukuClassStat[]
+  summary: JukuBoardSummary
+  /** キー未作成 (診断 I/F 未開通) なら null — 画面は帯を出さない */
+  diagnosisSyncStatus: { lastSuccessAt?: string; lastErrorAt?: string; lastError?: string } | null
+}
+
+export type JukuBoardParams = {
+  cohort?: string
+  round?: number | 'all'
+  status?: string[]
+  classCode?: string[]
+  diagnosis?: 'all' | 'done' | 'none' | 'unmatched' | 'quality'
+  linked?: 'all' | 'unlinked'
+  waitlistOpt?: 'all' | 'yes' | 'no'
+  marks?: string[]
+  choiceClass?: string
+  choiceScope?: 'any' | 'first'
+  q?: string
+  sort?: string
+  includeDuplicateOld?: boolean
+}
+
+export type JukuApplicationState = {
+  id: string
+  status: JukuStatus
+  classCode: string | null
+  waitlistRank: number | null
+  rejectionReason: JukuRejectionReasonCode | null
+  rev: string
+  confirmationStatus?: string
+}
+
+export type JukuApplicationDetail = {
+  application: JukuBoardApplication | null
+  answers: Record<string, unknown>
+  activityLog: Array<{
+    id: string
+    kind: string
+    detail: string | null
+    actorName: string | null
+    reason: string | null
+    createdAt: string
+  }>
+  notifications: Array<{
+    id: string
+    type: string
+    result: string
+    failureReason: string | null
+    altContactAt: string | null
+    createdAt: string
+  }>
+  diagnosis: Array<{
+    id: string
+    takenAt: string | null
+    payload: Record<string, unknown>
+    linkKind: string | null
+    superseded: boolean
+  }>
+  selectionFlags: Array<{
+    kind: string
+    reason: string | null
+    actorName: string | null
+    createdAt: string
+  }>
+}
+
+export type JukuTransitionOptions = JukuApplicationState & {
+  transitions: Array<{
+    action: JukuTransitionAction
+    to: JukuStatus
+    allowed: boolean
+    requiresClassCode: boolean
+    requiresRejectionReason: boolean
+    blockedReason: string | null
+  }>
+}
+
+export type JukuTransitionRequest = {
+  action?: JukuTransitionAction
+  adminTarget?: JukuStatus
+  classCode?: string | null
+  reason?: string | null
+  rejectionReason?: JukuRejectionReasonCode | null
+  expectedRev: string
+}
+
+export type JukuPatchRequest = {
+  expectedRev: string
+  note?: string | null
+  classCode?: string | null
+  rejectionReason?: JukuRejectionReasonCode
+  waitlistRank?: number
+}
+
+export type JukuBulkTransitionResult = {
+  applied: string[]
+  conflicted: string | null
+  remaining: string[]
+}
+
+export type JukuFriendCandidate = {
+  id: string
+  displayName: string | null
+  pictureUrl: string | null
+  lineUserId: string
+  isFollowing: boolean
+}
+
+export type JukuIntegrityResponse = {
+  cohort: string
+  applications: Array<{
+    id: string
+    applicantName: string | null
+    formSubmissionId: string
+    status: JukuStatus
+    integrityError: string | null
+    confirmationStatus: string
+    rev: string
+    createdAt: string
+  }>
+  orphans: Array<{
+    formSubmissionId: string
+    formId: string
+    cohort: string
+    round: number
+    applicantName: string | null
+    createdAt: string
+  }>
+}
+
 export const api = {
   friends: {
     list: (params?: FriendListParams) => {
@@ -1447,6 +1753,124 @@ export const api = {
         headers: { 'Content-Type': file.type || 'application/octet-stream' },
         body: buf,
       })
+    },
+  },
+
+  // ─── 志望校選び塾 CRM (M2: 選考ボード + 配席) ───
+  // 通知 (M3) と診断・紐づけ解消 (M4) の名前空間はそのマイルストーンで足す。
+  juku: {
+    applications: {
+      list: (params: JukuBoardParams = {}) => {
+        const query = new URLSearchParams()
+        const put = (key: string, value: string | number | undefined | null) => {
+          if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
+        }
+        put('cohort', params.cohort)
+        put('round', params.round)
+        put('status', params.status?.join(','))
+        put('classCode', params.classCode?.join(','))
+        put('diagnosis', params.diagnosis)
+        put('linked', params.linked)
+        put('waitlistOpt', params.waitlistOpt)
+        put('marks', params.marks?.join(','))
+        put('choiceClass', params.choiceClass)
+        put('choiceScope', params.choiceScope)
+        put('q', params.q)
+        put('sort', params.sort)
+        if (params.includeDuplicateOld) query.set('includeDuplicateOld', '1')
+        return fetchApi<ApiResponse<JukuBoardResponse>>(`/api/juku/applications?${query}`)
+      },
+      get: (id: string) =>
+        fetchApi<ApiResponse<JukuApplicationDetail>>(`/api/juku/applications/${id}`),
+      transitions: (id: string) =>
+        fetchApi<ApiResponse<JukuTransitionOptions>>(`/api/juku/transitions/${id}`),
+      transition: (id: string, body: JukuTransitionRequest) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/transition`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      bulkTransition: (body: {
+        action: JukuTransitionAction
+        targets: Array<{ id: string; expectedRev: string }>
+        rejectionReason?: JukuRejectionReasonCode
+      }) =>
+        jukuWrite<JukuBulkTransitionResult>('/api/juku/applications/bulk-transition', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      patch: (id: string, body: JukuPatchRequest) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        }),
+      linkFriend: (id: string, body: { friendId: string; expectedRev: string }) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/link-friend`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      unlinkFriend: (id: string, body: { expectedRev: string }) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/unlink-friend`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      clearDuplicate: (id: string, body: { expectedRev: string; reason?: string }) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/clear-duplicate`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+    },
+    friendCandidates: (applicationId: string, q: string) =>
+      fetchApi<ApiResponse<{ candidates: JukuFriendCandidate[] }>>(
+        `/api/juku/friend-candidates?applicationId=${encodeURIComponent(applicationId)}&q=${encodeURIComponent(q)}`,
+      ),
+    classes: (cohort?: string) =>
+      fetchApi<ApiResponse<{ cohort: string; classes: JukuClassStat[] }>>(
+        `/api/juku/classes${cohort ? `?cohort=${encodeURIComponent(cohort)}` : ''}`,
+      ),
+    flags: {
+      add: (body: { friendId: string; kind: JukuFlagKind; reason: string }) =>
+        jukuWrite<{ kind: string }>('/api/juku/flags', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      remove: (body: { friendId: string; kind: JukuFlagKind }) =>
+        jukuWrite<{ removed: boolean }>('/api/juku/flags', {
+          method: 'DELETE',
+          body: JSON.stringify(body),
+        }),
+    },
+    integrity: (cohort?: string) =>
+      fetchApi<ApiResponse<JukuIntegrityResponse>>(
+        `/api/juku/integrity${cohort ? `?cohort=${encodeURIComponent(cohort)}` : ''}`,
+      ),
+    intake: {
+      retry: (formSubmissionId: string) =>
+        jukuWrite<{ applicationId: string; failures: Array<{ step: string }> }>(
+          '/api/juku/intake/retry',
+          { method: 'POST', body: JSON.stringify({ formSubmissionId }) },
+        ),
+      confirmResolve: (body: {
+        applicationId: string
+        result: 'sent' | 'failed'
+        expectedRev: string
+      }) =>
+        jukuWrite<JukuApplicationState>('/api/juku/intake/confirm-resolve', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+    },
+    formSettings: {
+      save: (body: {
+        formId: string
+        lineAccountId: string
+        cohort: string
+        round: number
+        isOpen: boolean
+      }) =>
+        fetchApi<ApiResponse<{ formId: string; isOpen: boolean }>>('/api/juku/form-settings', {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        }),
     },
   },
 }

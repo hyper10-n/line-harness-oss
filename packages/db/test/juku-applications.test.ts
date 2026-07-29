@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   applyJukuDuplicateMarks,
+  applyJukuTransition,
   createJukuApplication,
   getJukuApplicationByFormSubmissionId,
   getJukuApplicationsForFriendInRound,
@@ -206,5 +207,261 @@ describe('applyJukuDuplicateMarks', () => {
   test('空の marks では書き込みを行わないべき', async () => {
     const result = await applyJukuDuplicateMarks(db, []);
     expect(result).toEqual({ applied: 0, expected: 0 });
+  });
+});
+
+describe('applyJukuTransition', () => {
+  const NO_EFFECTS = {
+    setClassCode: false,
+    releaseClassCode: false,
+    assignWaitlistRank: false,
+    clearWaitlistRank: false,
+    setRejectionReason: false,
+  };
+
+  function baseTransition(id: string, expectedRev: string) {
+    return {
+      id,
+      expectedRev,
+      toStatus: 'screening' as const,
+      effects: { ...NO_EFFECTS },
+      cohort: '202610',
+      currentWaitlistRank: null,
+      actorStaffId: 'env-owner',
+      actorName: 'Owner',
+    };
+  }
+
+  /** 補欠を rank 1..n で並べる。form_submissions も人数分用意する */
+  async function seedWaitlist(count: number): Promise<string[]> {
+    const ids: string[] = [];
+    for (let i = 1; i <= count; i++) {
+      const subId = `sub-w${i}`;
+      sqlite
+        .prepare(
+          `INSERT INTO form_submissions (id, form_id, data, created_at) VALUES (?, 'form-1', '{}', ?)`,
+        )
+        .run(subId, `2026-07-0${i}T00:00:00.000+09:00`);
+      const row = await createJukuApplication(db, {
+        lineAccountId: 'acc-1',
+        cohort: '202610',
+        round: 1,
+        formSubmissionId: subId,
+        friendId: null,
+      });
+      sqlite
+        .prepare(`UPDATE juku_applications SET status = 'waitlisted', waitlist_rank = ? WHERE id = ?`)
+        .run(i, row.id);
+      ids.push(row.id);
+    }
+    return ids;
+  }
+
+  function ranks(): Array<{ id: string; waitlist_rank: number | null }> {
+    return sqlite
+      .prepare(
+        `SELECT id, waitlist_rank FROM juku_applications
+          WHERE cohort = '202610' ORDER BY waitlist_rank IS NULL, waitlist_rank`,
+      )
+      .all() as Array<{ id: string; waitlist_rank: number | null }>;
+  }
+
+  test('楽観条件が合わなければ 1 行も書かないべき', async () => {
+    const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+
+    const result = await applyJukuTransition(db, {
+      ...baseTransition(app.id, 'stale-rev'),
+    });
+
+    expect(result.applied).toBe(false);
+    const row = (await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!;
+    expect(row.status).toBe('applied');
+    expect(row.rev).toBe(app.rev);
+    const logs = sqlite.prepare(`SELECT COUNT(*) AS c FROM juku_activity_log`).get() as { c: number };
+    expect(logs.c).toBe(0);
+  });
+
+  test('状態と rev を更新し履歴を残すべき', async () => {
+    const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+
+    const result = await applyJukuTransition(db, {
+      ...baseTransition(app.id, app.rev),
+      reason: '選考開始',
+      detail: '{"from":"applied","to":"screening"}',
+    });
+
+    expect(result.applied).toBe(true);
+    const row = (await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!;
+    expect(row.status).toBe('screening');
+    expect(row.rev).not.toBe(app.rev);
+    const log = sqlite
+      .prepare(`SELECT kind, reason, actor_staff_id, detail FROM juku_activity_log`)
+      .get() as { kind: string; reason: string; actor_staff_id: string; detail: string };
+    expect(log).toMatchObject({ kind: 'status', reason: '選考開始', actor_staff_id: 'env-owner' });
+  });
+
+  test('T3 当選は配席を設定すべき', async () => {
+    const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+
+    await applyJukuTransition(db, {
+      ...baseTransition(app.id, app.rev),
+      toStatus: 'accepted',
+      effects: { ...NO_EFFECTS, setClassCode: true },
+      classCode: 'A1',
+    });
+
+    const row = (await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!;
+    expect(row).toMatchObject({ status: 'accepted', class_code: 'A1' });
+  });
+
+  test('T4 補欠化は補欠 0 件でも 1 番から採番すべき', async () => {
+    const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+
+    await applyJukuTransition(db, {
+      ...baseTransition(app.id, app.rev),
+      toStatus: 'waitlisted',
+      effects: { ...NO_EFFECTS, assignWaitlistRank: true },
+    });
+
+    expect((await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!.waitlist_rank).toBe(1);
+  });
+
+  test('T4 補欠化は既存がいれば末尾に採番すべき', async () => {
+    await seedWaitlist(3);
+    const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+
+    await applyJukuTransition(db, {
+      ...baseTransition(app.id, app.rev),
+      toStatus: 'waitlisted',
+      effects: { ...NO_EFFECTS, assignWaitlistRank: true },
+    });
+
+    expect((await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!.waitlist_rank).toBe(4);
+  });
+
+  test('T8 繰り上げは先頭を抜いて後続の順位を詰めるべき (負数退避)', async () => {
+    const [first, second, third] = await seedWaitlist(3);
+    const target = (await getJukuApplicationByFormSubmissionId(db, 'sub-w1'))!;
+
+    const result = await applyJukuTransition(db, {
+      ...baseTransition(first, target.rev),
+      toStatus: 'promoted',
+      effects: { ...NO_EFFECTS, setClassCode: true, clearWaitlistRank: true },
+      classCode: 'A1',
+      currentWaitlistRank: 1,
+    });
+
+    expect(result.applied).toBe(true);
+    const rows = Object.fromEntries(ranks().map((r) => [r.id, r.waitlist_rank]));
+    expect(rows[first]).toBeNull(); // 繰り上げた本人は順位を持たない
+    expect(rows[second]).toBe(1); // 2 → 1
+    expect(rows[third]).toBe(2); // 3 → 2
+    const promoted = (await getJukuApplicationByFormSubmissionId(db, 'sub-w1'))!;
+    expect(promoted).toMatchObject({ status: 'promoted', class_code: 'A1' });
+  });
+
+  test('詰めで順位が動いた行は rev も同じバッチで進めるべき', async () => {
+    const [first, second, third] = await seedWaitlist(3);
+    const target = (await getJukuApplicationByFormSubmissionId(db, 'sub-w1'))!;
+    const before = Object.fromEntries(
+      (
+        sqlite
+          .prepare(`SELECT id, rev FROM juku_applications WHERE cohort = '202610'`)
+          .all() as Array<{ id: string; rev: string }>
+      ).map((r) => [r.id, r.rev]),
+    );
+
+    await applyJukuTransition(db, {
+      ...baseTransition(first, target.rev),
+      toStatus: 'promoted',
+      effects: { ...NO_EFFECTS, setClassCode: true, clearWaitlistRank: true },
+      classCode: 'A1',
+      currentWaitlistRank: 1,
+    });
+
+    // 据え置くと、詰めの前に読んだ古い rev でその行を書けてしまう
+    const after = Object.fromEntries(
+      (
+        sqlite
+          .prepare(`SELECT id, rev FROM juku_applications WHERE cohort = '202610'`)
+          .all() as Array<{ id: string; rev: string }>
+      ).map((r) => [r.id, r.rev]),
+    );
+    expect(after[second]).not.toBe(before[second]);
+    expect(after[third]).not.toBe(before[third]);
+    expect(after[second]).not.toBe(after[third]);
+  });
+
+  test('中間の順位を抜いても前後が壊れないべき', async () => {
+    const [first, second, third] = await seedWaitlist(3);
+    const target = (await getJukuApplicationByFormSubmissionId(db, 'sub-w2'))!;
+
+    await applyJukuTransition(db, {
+      ...baseTransition(second, target.rev),
+      toStatus: 'withdrawn',
+      effects: { ...NO_EFFECTS, clearWaitlistRank: true },
+      currentWaitlistRank: 2,
+    });
+
+    const rows = Object.fromEntries(ranks().map((r) => [r.id, r.waitlist_rank]));
+    expect(rows[first]).toBe(1); // 前は動かない
+    expect(rows[second]).toBeNull();
+    expect(rows[third]).toBe(2); // 3 → 2
+  });
+
+  test('末尾を抜いた場合は他の順位が動かないべき', async () => {
+    const [first, second, third] = await seedWaitlist(3);
+    const target = (await getJukuApplicationByFormSubmissionId(db, 'sub-w3'))!;
+
+    await applyJukuTransition(db, {
+      ...baseTransition(third, target.rev),
+      toStatus: 'rejected',
+      effects: { ...NO_EFFECTS, clearWaitlistRank: true, setRejectionReason: true },
+      rejectionReason: 'slot',
+      currentWaitlistRank: 3,
+    });
+
+    const rows = Object.fromEntries(ranks().map((r) => [r.id, r.waitlist_rank]));
+    expect(rows[first]).toBe(1);
+    expect(rows[second]).toBe(2);
+    expect(rows[third]).toBeNull();
+    expect((await getJukuApplicationByFormSubmissionId(db, 'sub-w3'))!.rejection_reason).toBe('slot');
+  });
+
+  test('T7 辞退は配席を解放すべき', async () => {
+    const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+    sqlite
+      .prepare(`UPDATE juku_applications SET status = 'accepted', class_code = 'A1' WHERE id = ?`)
+      .run(app.id);
+    const seated = (await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!;
+
+    await applyJukuTransition(db, {
+      ...baseTransition(app.id, seated.rev),
+      toStatus: 'withdrawn',
+      effects: { ...NO_EFFECTS, releaseClassCode: true },
+    });
+
+    const row = (await getJukuApplicationByFormSubmissionId(db, 'sub-old'))!;
+    expect(row).toMatchObject({ status: 'withdrawn', class_code: null });
+  });
+
+  test('競合時は付随更新も履歴も書かれないべき', async () => {
+    const [first] = await seedWaitlist(2);
+
+    const result = await applyJukuTransition(db, {
+      ...baseTransition(first, 'stale-rev'),
+      toStatus: 'promoted',
+      effects: { ...NO_EFFECTS, setClassCode: true, clearWaitlistRank: true },
+      classCode: 'A1',
+      currentWaitlistRank: 1,
+    });
+
+    expect(result.applied).toBe(false);
+    const rows = ranks();
+    expect(rows.map((r) => r.waitlist_rank)).toEqual([1, 2]); // 詰めが走っていない
+    const row = (await getJukuApplicationByFormSubmissionId(db, 'sub-w1'))!;
+    expect(row).toMatchObject({ status: 'waitlisted', class_code: null });
+    const logs = sqlite.prepare(`SELECT COUNT(*) AS c FROM juku_activity_log`).get() as { c: number };
+    expect(logs.c).toBe(0);
   });
 });

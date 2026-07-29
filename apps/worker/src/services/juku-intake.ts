@@ -188,7 +188,7 @@ export async function runJukuIntake(
  * 復旧で intake が実行される順序が応募の新旧と一致しないため。全体を組み直す
  * ことで、相互参照や正本不在が構造的に起きない。
  */
-async function reconcileDuplicates(
+export async function reconcileDuplicates(
   db: D1Database,
   application: JukuApplicationRow,
   attempt = 0,
