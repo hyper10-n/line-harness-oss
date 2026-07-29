@@ -174,3 +174,22 @@ export function formatAnswer(value: unknown): string {
   if (typeof value === 'object') return JSON.stringify(value)
   return String(value)
 }
+
+// ─── 通知 (M3) の表示名 ───
+
+/** 一覧の通知セル・詳細の通知記録で使う種別の短縮名 */
+export const NOTIFICATION_TYPE_SHORT: Record<string, string> = {
+  accepted: '当選',
+  rejected: '落選',
+  waitlisted: '補欠',
+  promoted: '繰上',
+}
+
+/** 宛先単位の結果。sending は中断で残った「結果不明」と同じ扱いで見せる */
+export const NOTIFICATION_RESULT_LABELS: Record<string, string> = {
+  sending: '結果不明（送信中のまま）',
+  success: '送信済み',
+  failed: '送信失敗',
+  unknown: '結果不明',
+  alt_contact: '代替連絡で伝達',
+}

@@ -39,6 +39,7 @@ export * from './juku-drafts';
 export * from './juku-idempotency';
 export * from './juku-classes';
 export * from './juku-flags';
+export * from './juku-notifications';
 
 /**
  * Thin wrapper around D1Database.

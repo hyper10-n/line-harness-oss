@@ -12,6 +12,7 @@ import type {
 import { api } from '@/lib/api'
 import {
   BUS_TOUR_SYMBOLS,
+  NOTIFICATION_TYPE_SHORT,
   REJECTION_REASONS,
   REJECTION_REASON_LABELS,
   STATUS_BADGE_CLASS,
@@ -118,29 +119,66 @@ export function DiagnosisCell({ application }: { application: JukuBoardApplicati
   )
 }
 
-/** 通知セル (screens §1-7)。送信経路は M3 なので M2 では既定で未送信 */
+/**
+ * 通知セル (screens §1-7)。結果不明 (unknown / 中断で残った sending) は「要確認」
+ * として出す — 解消操作は詳細パネルの通知記録から行う (screens §4-5)。
+ */
+const NOTIFICATION_RESULT_MARK: Record<string, { mark: string; className: string }> = {
+  success: { mark: '✓', className: 'text-emerald-700' },
+  failed: { mark: '✕', className: 'text-red-600' },
+  alt_contact: { mark: '代替', className: 'text-emerald-800' },
+  unknown: { mark: '要確認', className: 'text-amber-600' },
+  sending: { mark: '要確認', className: 'text-amber-600' },
+}
+
+/**
+ * 繰り上げ当選の 48h 期限 (screens §1-7)。起算は通知の送信成功時または代替連絡の
+ * 記録時なので、繰り上げ当選でも未送信の間は期限が無い =「通知待ち」。
+ */
+function PromotionDeadline({ deadline }: { deadline: string | null }) {
+  if (!deadline) {
+    return <span className="text-[10px] text-amber-700">通知待ち</span>
+  }
+  const remainingMs = new Date(deadline).getTime() - Date.now()
+  if (Number.isNaN(remainingMs)) return null
+  if (remainingMs <= 0) {
+    return <span className="text-[10px] font-bold text-red-600">期限超過</span>
+  }
+  const hours = Math.floor(remainingMs / (60 * 60 * 1000))
+  return (
+    <span className={`text-[10px] ${hours < 24 ? 'text-amber-700 font-bold' : 'text-gray-500'}`}>
+      残 {hours}h
+    </span>
+  )
+}
+
 export function NotificationCell({ application }: { application: JukuBoardApplication }) {
+  const showsDeadline = application.status === 'promoted'
   if (application.notifications.length === 0) {
-    return <span className="text-gray-300 text-xs">—</span>
+    return showsDeadline ? (
+      <PromotionDeadline deadline={application.promotionDeadline} />
+    ) : (
+      <span className="text-gray-300 text-xs">—</span>
+    )
   }
   return (
     <div className="space-y-0.5">
-      {application.notifications.map((notification) => (
-        <div key={notification.type} className="text-[10px] leading-tight">
-          <span
-            className={
-              notification.result === 'success'
-                ? 'text-emerald-700'
-                : notification.result === 'failed'
-                  ? 'text-red-600'
-                  : 'text-amber-600'
-            }
-          >
-            {notification.result === 'success' ? '✓' : notification.result === 'failed' ? '✕' : '要確認'}
-          </span>{' '}
-          {formatDateTime(notification.createdAt)}
-        </div>
-      ))}
+      {showsDeadline && <PromotionDeadline deadline={application.promotionDeadline} />}
+      {application.notifications.map((notification) => {
+        const mark = NOTIFICATION_RESULT_MARK[notification.result] ?? {
+          mark: notification.result,
+          className: 'text-gray-500',
+        }
+        return (
+          <div key={notification.type} className="text-[10px] leading-tight">
+            <span className="text-gray-400">
+              {NOTIFICATION_TYPE_SHORT[notification.type] ?? notification.type}
+            </span>{' '}
+            <span className={mark.className}>{mark.mark}</span>{' '}
+            {formatDateTime(notification.createdAt)}
+          </div>
+        )
+      })}
     </div>
   )
 }

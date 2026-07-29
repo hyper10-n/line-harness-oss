@@ -408,6 +408,107 @@ export type JukuApplicationDetail = {
   }>
 }
 
+// ─── 通知 (M3) ───
+
+export type JukuNotificationType = 'accepted' | 'rejected' | 'waitlisted' | 'promoted'
+
+/** 内訳 1 行。解消導線 (紐づけ・代替連絡・手動確認) に要る値を持つ */
+export type JukuNotificationTarget = {
+  applicationId: string
+  applicantName: string | null
+  status: JukuStatus
+  classCode: string | null
+  friendId: string | null
+  /** 代替連絡の記録に使う楽観トークン */
+  rev: string | null
+  email: string | null
+  phone: string | null
+  notificationId: string | null
+  notificationResult: string | null
+  failureReason: string | null
+}
+
+/** 除外の 7 種 (screens §4-3)。相互排他で 対象 − 合計 = 送信できる */
+export type JukuNotificationBreakdown = {
+  duplicateOld: JukuNotificationTarget[]
+  duplicateNew: JukuNotificationTarget[]
+  alreadySent: JukuNotificationTarget[]
+  failed: JukuNotificationTarget[]
+  unknown: JukuNotificationTarget[]
+  unlinked: JukuNotificationTarget[]
+  blocked: JukuNotificationTarget[]
+}
+
+export type JukuNotificationRunView = {
+  id: string
+  cohort: string
+  round: number
+  type: JukuNotificationType
+  status: string
+  startedAt: string
+  actorName: string | null
+  untouchedCount: number
+  unresolved: Array<{
+    notificationId: string
+    applicationId: string
+    applicantName: string | null
+    result: string
+    createdAt: string
+  }>
+}
+
+export type JukuNotificationTypeSummary = {
+  type: JukuNotificationType
+  targetCount: number
+  sendableCount: number
+  counts: Record<string, number>
+  capacityBlocked: boolean
+  sendable: JukuNotificationTarget[]
+  breakdown: JukuNotificationBreakdown
+  activeRun: JukuNotificationRunView | null
+}
+
+export type JukuNotificationSummary = {
+  cohort: string
+  round: number
+  rounds: number[]
+  lineAccountId: string
+  classes: JukuClassStat[]
+  overCapacityClasses: string[]
+  types: JukuNotificationTypeSummary[]
+}
+
+export type JukuNotificationSendRequest = {
+  cohort: string
+  round: number
+  type: JukuNotificationType
+  templateId: string
+  variables: Record<string, string>
+}
+
+export type JukuNotificationTestResult = {
+  sent: number
+  failed: number
+  results: Array<{ friendId: string; displayName: string | null; ok: boolean; error: string | null }>
+  testPassed: boolean
+  testedAt: string
+}
+
+export type JukuNotificationSendResult = {
+  runId: string
+  runStatus: string
+  outcomes: Array<{
+    applicationId: string
+    applicantName: string | null
+    /** 失敗者の個別トーク導線 (/chats?friend=...) に使う */
+    friendId: string
+    result: 'success' | 'failed' | 'unknown' | 'skipped'
+    notificationId: string | null
+    error: string | null
+  }>
+  counts: Record<string, number>
+}
+
 export type JukuTransitionOptions = JukuApplicationState & {
   transitions: Array<{
     action: JukuTransitionAction
@@ -1756,8 +1857,8 @@ export const api = {
     },
   },
 
-  // ─── 志望校選び塾 CRM (M2: 選考ボード + 配席) ───
-  // 通知 (M3) と診断・紐づけ解消 (M4) の名前空間はそのマイルストーンで足す。
+  // ─── 志望校選び塾 CRM (M2: 選考ボード + 配席 / M3: 当落通知) ───
+  // 診断・紐づけ解消 (M4) の名前空間はそのマイルストーンで足す。
   juku: {
     applications: {
       list: (params: JukuBoardParams = {}) => {
@@ -1818,6 +1919,12 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(body),
         }),
+      /** 代替連絡の記録。当該種別を消化済みにする (繰り上げは 48h 起算) */
+      altContact: (id: string, body: { type: JukuNotificationType; expectedRev: string }) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/alt-contact`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
     },
     friendCandidates: (applicationId: string, q: string) =>
       fetchApi<ApiResponse<{ candidates: JukuFriendCandidate[] }>>(
@@ -1858,6 +1965,36 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(body),
         }),
+    },
+    notifications: {
+      summary: (cohort: string, round?: number) => {
+        const query = new URLSearchParams({ cohort })
+        if (round !== undefined) query.set('round', String(round))
+        return fetchApi<ApiResponse<JukuNotificationSummary>>(
+          `/api/juku/notifications/summary?${query}`,
+        )
+      },
+      test: (body: JukuNotificationSendRequest) =>
+        jukuWrite<JukuNotificationTestResult>('/api/juku/notifications/test', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      send: (body: JukuNotificationSendRequest) =>
+        jukuWrite<JukuNotificationSendResult>('/api/juku/notifications/send', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      /** 結果不明 (と中断で残った送信中) の手動解消。これが唯一の解消操作 */
+      resolve: (notificationId: string, result: 'success' | 'failed') =>
+        jukuWrite<{ notificationId: string; result: string }>(
+          `/api/juku/notifications/${notificationId}/resolve`,
+          { method: 'POST', body: JSON.stringify({ result }) },
+        ),
+      closeRun: (runId: string) =>
+        jukuWrite<{ runId: string; status: string }>(
+          `/api/juku/notifications/runs/${runId}/close`,
+          { method: 'POST', body: JSON.stringify({}) },
+        ),
     },
     formSettings: {
       save: (body: {

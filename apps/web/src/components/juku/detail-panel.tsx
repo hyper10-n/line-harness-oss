@@ -20,6 +20,8 @@ import {
   DETAIL_SECTIONS,
   FLAG_LABELS,
   LONG_ANSWER_QUESTIONS,
+  NOTIFICATION_RESULT_LABELS,
+  NOTIFICATION_TYPE_SHORT,
   REJECTION_REASONS,
   REJECTION_REASON_LABELS,
   STATUS_LABELS,
@@ -86,6 +88,7 @@ export default function ApplicantDetailPanel({
   // フラグは friend に付いて期をまたぐので、理由なしでは次の期に読み返せない
   const [flagDraft, setFlagDraft] = useState<'caution' | 'priority' | null>(null)
   const [flagReason, setFlagReason] = useState('')
+  const [resolvingId, setResolvingId] = useState<string | null>(null)
   /** 候補検索の発行順。古い応答で新しい候補を上書きしないためのガード */
   const candidateSeq = useRef(0)
 
@@ -134,6 +137,32 @@ export default function ApplicantDetailPanel({
       return
     }
     onChanged()
+  }
+
+  /**
+   * 結果不明の解消 (spec §7.5.2 ガード⑥)。messages_log は成功時しか書かれないので
+   * 管理画面のトーク履歴では確認できない — 実配信の確認は OA Manager で行う。
+   */
+  const resolveNotification = async (notificationId: string, result: 'success' | 'failed') => {
+    const message =
+      result === 'failed'
+        ? 'LINE Official Account Manager のトーク画面で「実際に配信されていない」ことを確認しましたか？ 確認せずに失敗として記録すると、個別連絡と重複して伝わることがあります。'
+        : '送信できたものとして記録します。よろしいですか？'
+    if (!confirm(message)) return
+    setResolvingId(notificationId)
+    setError(null)
+    try {
+      const res = await api.juku.notifications.resolve(notificationId, result)
+      if (!res.success) setError(res.error)
+      else {
+        await load()
+        onChanged()
+      }
+    } catch {
+      setError('記録できませんでした')
+    } finally {
+      setResolvingId(null)
+    }
   }
 
   const changeRejectionReason = async (reason: JukuRejectionReasonCode) => {
@@ -462,17 +491,42 @@ export default function ApplicantDetailPanel({
           </section>
         )}
 
-        {/* 通知記録 */}
+        {/* 通知記録。結果不明の解消はここと通知画面の 2 か所からできる (screens §4-5) */}
         <section className="border-t border-gray-100 pt-3">
           <h3 className="text-xs font-bold text-gray-500 mb-1.5">通知記録</h3>
           {detail && detail.notifications.length === 0 ? (
             <p className="text-xs text-gray-400">まだ通知は送信されていません</p>
           ) : (
-            <ul className="space-y-1">
+            <ul className="space-y-1.5">
               {detail?.notifications.map((notification) => (
                 <li key={notification.id} className="text-xs text-gray-700">
-                  {notification.type} — {notification.result}（
-                  {formatDateTime(notification.createdAt)}）
+                  <span className="font-medium">
+                    {NOTIFICATION_TYPE_SHORT[notification.type] ?? notification.type}
+                  </span>{' '}
+                  — {NOTIFICATION_RESULT_LABELS[notification.result] ?? notification.result}（
+                  {formatDateTime(notification.altContactAt ?? notification.createdAt)}）
+                  {notification.failureReason && (
+                    <span className="text-red-600 ml-1">{notification.failureReason}</span>
+                  )}
+                  {canManage &&
+                    (notification.result === 'unknown' || notification.result === 'sending') && (
+                      <span className="flex gap-1 mt-0.5">
+                        <button
+                          disabled={resolvingId === notification.id}
+                          onClick={() => void resolveNotification(notification.id, 'success')}
+                          className="px-2 py-0.5 rounded border border-gray-300 hover:bg-gray-50"
+                        >
+                          成功として記録
+                        </button>
+                        <button
+                          disabled={resolvingId === notification.id}
+                          onClick={() => void resolveNotification(notification.id, 'failed')}
+                          className="px-2 py-0.5 rounded border border-red-300 text-red-700 hover:bg-red-50"
+                        >
+                          失敗として記録
+                        </button>
+                      </span>
+                    )}
                 </li>
               ))}
             </ul>

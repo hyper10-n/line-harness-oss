@@ -2,7 +2,10 @@ import { Hono, type Context } from 'hono';
 import {
   addFriendSelectionFlag,
   applyJukuTransition,
+  claimJukuNotificationRun,
   clearJukuDuplicate,
+  closeJukuNotificationRun,
+  finalizeJukuNotificationRun,
   getAccountSetting,
   getFormById,
   getFormSubmissionById,
@@ -12,17 +15,27 @@ import {
   getJukuFormSettings,
   getJukuFormSettingsList,
   getJukuMaxWaitlistRank,
+  getJukuNotificationRunById,
+  getLatestJukuNotificationTest,
   getLineAccountById,
+  getTemplateById,
+  listActiveJukuNotificationRuns,
   listFriendSelectionFlags,
   listJukuActivityLog,
   listJukuApplications,
   listJukuClasses,
   listJukuDiagnosisForApplication,
+  listJukuNotificationsByRun,
   listJukuNotificationsForApplication,
+  listJukuNotificationsForCohort,
   listJukuOrphanSubmissions,
+  parseExpectedTargets,
   patchJukuApplication,
+  recordJukuAltContact,
   removeFriendSelectionFlag,
   resolveJukuConfirmationManually,
+  resolveJukuNotificationManually,
+  saveJukuNotificationTest,
   searchJukuFriendCandidates,
   setJukuApplicationFriend,
   setJukuApplicationIntegrityError,
@@ -34,6 +47,9 @@ import {
   type JukuApplicationWithAnswers,
   type JukuClassRow,
   type JukuFormSettingsRow,
+  type JukuNotificationRow,
+  type JukuNotificationRunRow,
+  type JukuNotificationTypeCode,
 } from '@line-crm/db';
 import type { JukuApplicationStatus } from '@line-crm/shared';
 import { requireRole } from '../middleware/role-guard.js';
@@ -48,6 +64,27 @@ import {
   type JukuTransitionAction,
 } from '../services/juku-state.js';
 import { reconcileDuplicates, runJukuIntake } from '../services/juku-intake.js';
+import {
+  NOTIFICATION_TARGET_STATUS,
+  NOTIFICATION_TYPES,
+  breakdownCounts,
+  buildAutoVariables,
+  classifyNotificationTargets,
+  executeNotificationSend,
+  forbiddenVariablesIn,
+  hashTargets,
+  hashTemplateContent,
+  hashVariables,
+  isCapacityBlocked,
+  isSupportedTemplateType,
+  missingVariableValues,
+  promotionDeadlineFrom,
+  renderTemplate,
+  targetSnapshotOf,
+  type JukuExcludedTarget,
+  type JukuNotifierApplication,
+  type RenderedMessage,
+} from '../services/juku-notifier.js';
 import type { Env } from '../index.js';
 
 // 志望校選び塾 CRM の API。M1 は募集ラウンド設定、M2 で選考ボード・配席・
@@ -598,7 +635,7 @@ function diagnosisSummary(row: JukuApplicationListRow) {
   };
 }
 
-function toBoardRow(row: JukuApplicationListRow): BoardRow {
+export function toBoardRow(row: JukuApplicationListRow): BoardRow {
   const answers = parseAnswers(row.answers);
   const motivation = answerText(answers, 'motivation');
   const longAnswerLength = LONG_ANSWER_KEYS.reduce(
@@ -700,7 +737,7 @@ export interface JukuClassStat {
  * クラス統計。母集団は「重複(旧) を除いた行」= サマリーバーと同じスコープ。
  * 一覧 API と GET /api/juku/classes の両方がこの関数を通る。
  */
-function buildClassStats(classes: JukuClassRow[], scope: BoardRow[]): JukuClassStat[] {
+export function buildClassStats(classes: JukuClassRow[], scope: BoardRow[]): JukuClassStat[] {
   return classes.map((cls) => {
     let filled = 0;
     let provisional = 0;
@@ -1923,5 +1960,933 @@ juku.post('/api/juku/intake/confirm-resolve', requireRole('owner', 'admin'), asy
   }
 });
 
+
+// ─── 通知 (§4.3) ─────────────────────────────────────────────────────────────
+//
+// 画面が見せる件数と、サーバーが実際に送る集合を同じ関数から出す。誤送信 0 件の
+// 要件は「画面の数と送信の実体がずれない」ことに依存している。
+
+const NOTIFICATION_TYPE_SET = new Set<string>(NOTIFICATION_TYPES);
+
+const isNotificationType = (value: unknown): value is JukuNotificationTypeCode =>
+  typeof value === 'string' && NOTIFICATION_TYPE_SET.has(value);
+
+interface NotificationContext {
+  cohort: string;
+  round: number;
+  /** この期に設定のある募集ラウンド (RoundSelector の選択肢) */
+  rounds: number[];
+  /** 応募フォームと同じ OA。通知・テスト送信の両方でこれを使う (判断 #7) */
+  lineAccountId: string;
+  rows: BoardRow[];
+  /** 内訳の serialize は宛先ごとに引くので、期の全件を毎回走査しないよう索引を持つ */
+  viewById: Map<string, BoardApplication>;
+  applications: JukuNotifierApplication[];
+  notifications: JukuNotificationRow[];
+  classes: JukuClassRow[];
+  classStats: JukuClassStat[];
+  overCapacityClasses: string[];
+}
+
+type NotificationContextResult =
+  | { ok: true; ctx: NotificationContext }
+  | { ok: false; status: 400 | 404; error: string };
+
+function toNotifierApplication(row: BoardRow): JukuNotifierApplication {
+  return {
+    id: row.raw.id,
+    round: row.raw.round,
+    status: row.raw.status,
+    classCode: row.raw.class_code,
+    friendId: row.raw.friend_id,
+    lineUserId: row.raw.friend_line_user_id,
+    isFollowing: Boolean(row.raw.friend_is_following),
+    duplicateKind: row.raw.duplicate_kind,
+    applicantName: row.view.applicantName,
+  };
+}
+
+/**
+ * 通知の判断材料を 1 回で揃える。期は必須 (別期の混在防止 — §4.3)。
+ * ラウンド未指定は「進行中のラウンド」= 設定のある最大ラウンドを既定にする
+ * (screens §4-2 の RoundSelector の既定と同じ)。
+ */
+async function loadNotificationContext(
+  db: D1Database,
+  input: { cohort: unknown; round: unknown },
+): Promise<NotificationContextResult> {
+  // 型は入口で潰す。数値の cohort が来ると trim() で TypeError になり、
+  // 入力の誤りが 500 (障害) として出てしまう
+  if (input.cohort != null && typeof input.cohort !== 'string') {
+    return { ok: false, status: 400, error: 'cohort は文字列で指定してください' };
+  }
+  const cohort = input.cohort?.trim();
+  if (!cohort) {
+    return { ok: false, status: 400, error: 'cohort は必須です' };
+  }
+
+  const settings = (await getJukuFormSettingsList(db)).filter((s) => s.cohort === cohort);
+  if (settings.length === 0) {
+    return { ok: false, status: 404, error: 'この期の募集ラウンド設定がありません' };
+  }
+  const rounds = [...new Set(settings.map((s) => s.round))].sort((a, b) => a - b);
+
+  let round = rounds[rounds.length - 1];
+  if (input.round != null && input.round !== '') {
+    const parsed = Number(input.round);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      return { ok: false, status: 400, error: 'round は 1 以上の整数で指定してください' };
+    }
+    round = parsed;
+  }
+  const setting = settings.find((s) => s.round === round);
+  if (!setting) {
+    return { ok: false, status: 404, error: 'この募集ラウンドの設定がありません' };
+  }
+
+  const [classes, rawRows, notifications] = await Promise.all([
+    listJukuClasses(db, cohort),
+    listJukuApplications(db, { cohort }),
+    listJukuNotificationsForCohort(db, cohort),
+  ]);
+  const rows = rawRows.map(toBoardRow);
+  // 充足数・超過の定義は選考ボードと 1 か所で共有する (n/4 と通知のブロック判定が
+  // 食い違うと、配席ボードで解消したのに送信できない、が起きる)
+  const classStats = buildClassStats(classes, rows.filter((row) => !isDuplicateOld(row)));
+
+  return {
+    ok: true,
+    ctx: {
+      cohort,
+      round,
+      rounds,
+      lineAccountId: setting.line_account_id,
+      rows,
+      viewById: new Map(rows.map((row) => [row.raw.id, row.view])),
+      applications: rows.map(toNotifierApplication),
+      notifications,
+      classes,
+      classStats,
+      overCapacityClasses: classStats.filter((cls) => cls.isOver).map((cls) => cls.code),
+    },
+  };
+}
+
+/**
+ * リクエスト本文の読み取り。壊れた JSON で `c.req.json()` が例外を投げると、
+ * 呼び出し側の入力ミスが 500 (障害の合図) として出てしまう。読めない本文は
+ * 入力エラーとして 400 に落とす。
+ */
+async function readJsonBody<T>(c: Context<Env>): Promise<{ ok: true; body: T } | { ok: false }> {
+  try {
+    const body = await c.req.json<T>();
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) return { ok: false };
+    return { ok: true, body };
+  } catch {
+    return { ok: false };
+  }
+}
+
+const BAD_BODY = { success: false, error: 'リクエストの形式が不正です' } as const;
+
+/** 内訳行。解消導線 (紐づけ・代替連絡・手動確認) に要る値だけを返す */
+function serializeNotificationTarget(entry: JukuExcludedTarget, ctx: NotificationContext) {
+  const view = ctx.viewById.get(entry.application.id) ?? null;
+  return {
+    applicationId: entry.application.id,
+    applicantName: entry.application.applicantName,
+    status: entry.application.status,
+    classCode: entry.application.classCode,
+    friendId: entry.application.friendId,
+    /** 代替連絡の記録に要る楽観トークン */
+    rev: view?.rev ?? null,
+    email: view?.email ?? null,
+    phone: view?.phone ?? null,
+    notificationId: entry.notification?.id ?? null,
+    notificationResult: entry.notification?.result ?? null,
+    failureReason: entry.notification?.failure_reason ?? null,
+  };
+}
+
+function serializeSendableTarget(application: JukuNotifierApplication, ctx: NotificationContext) {
+  return serializeNotificationTarget({ application, notification: null }, ctx);
+}
+
+/**
+ * run の完了評価 (§2.1)。expected_targets の全員に確定状態の宛先行があるときだけ
+ * 確定させる。ループ途中の部分的な子行だけで完了化しない。
+ *
+ * 確定後の status は「失敗が 1 件でもあれば failed、なければ done」とする
+ * (alt_contact は失敗として数えない)。
+ */
+async function evaluateNotificationRun(
+  db: D1Database,
+  run: JukuNotificationRunRow,
+): Promise<{
+  run: JukuNotificationRunRow;
+  unresolved: JukuNotificationRow[];
+  /** 宛先行が作られなかった expected_target (未着手) の件数 */
+  untouched: number;
+  finalized: 'done' | 'failed' | null;
+}> {
+  const rows = await listJukuNotificationsByRun(db, run.id);
+  const expected = parseExpectedTargets(run);
+  const settled = new Set(
+    rows
+      .filter((row) => ['success', 'failed', 'alt_contact'].includes(row.result))
+      .map((row) => row.application_id),
+  );
+  const unresolved = rows.filter((row) => row.result === 'sending' || row.result === 'unknown');
+  const untouched = expected.filter((target) => !rows.some((r) => r.application_id === target.applicationId)).length;
+
+  let finalized: 'done' | 'failed' | null = null;
+  if (run.status === 'running' && expected.every((target) => settled.has(target.applicationId))) {
+    const status = rows.some((row) => row.result === 'failed') ? 'failed' : 'done';
+    if (await finalizeJukuNotificationRun(db, run.id, status)) finalized = status;
+  }
+
+  return { run, unresolved, untouched, finalized };
+}
+
+function serializeRun(
+  run: JukuNotificationRunRow,
+  evaluated: { unresolved: JukuNotificationRow[]; untouched: number; finalized: string | null },
+  ctx: NotificationContext,
+) {
+  const nameOf = (applicationId: string): string | null =>
+    ctx.viewById.get(applicationId)?.applicantName ?? null;
+  return {
+    id: run.id,
+    cohort: run.cohort,
+    round: run.round,
+    type: run.type,
+    status: evaluated.finalized ?? run.status,
+    startedAt: run.started_at,
+    actorName: run.actor_name,
+    untouchedCount: evaluated.untouched,
+    unresolved: evaluated.unresolved.map((row) => ({
+      notificationId: row.id,
+      applicationId: row.application_id,
+      applicantName: nameOf(row.application_id),
+      result: row.result,
+      createdAt: row.created_at,
+    })),
+  };
+}
+
+/** 種別 1 つ分のサマリー。ウィザードの ①カード と ②内訳 が同じ値を読む */
+function buildTypeSummary(ctx: NotificationContext, type: JukuNotificationTypeCode) {
+  const classified = classifyNotificationTargets(ctx.applications, ctx.notifications, {
+    type,
+    round: ctx.round,
+  });
+  const counts = breakdownCounts(classified.breakdown);
+  return {
+    classified,
+    payload: {
+      type,
+      targetCount: classified.targets.length,
+      sendableCount: classified.sendable.length,
+      counts,
+      capacityBlocked: isCapacityBlocked(type, ctx.overCapacityClasses),
+      sendable: classified.sendable.map((app) => serializeSendableTarget(app, ctx)),
+      breakdown: {
+        duplicateOld: classified.breakdown.duplicateOld.map((e) => serializeNotificationTarget(e, ctx)),
+        duplicateNew: classified.breakdown.duplicateNew.map((e) => serializeNotificationTarget(e, ctx)),
+        alreadySent: classified.breakdown.alreadySent.map((e) => serializeNotificationTarget(e, ctx)),
+        failed: classified.breakdown.failed.map((e) => serializeNotificationTarget(e, ctx)),
+        unknown: classified.breakdown.unknown.map((e) => serializeNotificationTarget(e, ctx)),
+        unlinked: classified.breakdown.unlinked.map((e) => serializeNotificationTarget(e, ctx)),
+        blocked: classified.breakdown.blocked.map((e) => serializeNotificationTarget(e, ctx)),
+      },
+    },
+  };
+}
+
+// GET /api/juku/notifications/summary — 種別ごとの 対象 / 送信できる / 内訳 7 種
+juku.get('/api/juku/notifications/summary', async (c) => {
+  try {
+    const url = new URL(c.req.url);
+    const loaded = await loadNotificationContext(c.env.DB, {
+      cohort: url.searchParams.get('cohort'),
+      round: url.searchParams.get('round'),
+    });
+    if (!loaded.ok) return c.json({ success: false, error: loaded.error }, loaded.status);
+    const { ctx } = loaded;
+
+    // 未解消 run の完了評価はここで行う (ループ途中で落ちた run を画面を開くたびに
+    // 確定させる。時間経過での自動 failed 化はしない — §2.1)
+    const activeRuns = await listActiveJukuNotificationRuns(c.env.DB, ctx.cohort);
+    const runsByType = new Map<string, ReturnType<typeof serializeRun>>();
+    for (const run of activeRuns) {
+      const evaluated = await evaluateNotificationRun(c.env.DB, run);
+      if (evaluated.finalized) continue;
+      runsByType.set(run.type, serializeRun(run, evaluated, ctx));
+    }
+
+    return c.json({
+      success: true,
+      data: {
+        cohort: ctx.cohort,
+        round: ctx.round,
+        rounds: ctx.rounds,
+        lineAccountId: ctx.lineAccountId,
+        classes: ctx.classStats,
+        overCapacityClasses: ctx.overCapacityClasses,
+        types: NOTIFICATION_TYPES.map((type) => ({
+          ...buildTypeSummary(ctx, type).payload,
+          activeRun: runsByType.get(type) ?? null,
+        })),
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/juku/notifications/summary error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+/** 受信時点では未検証。型の絞り込みは各ルートの入口で行う */
+interface NotificationSendBody {
+  cohort?: unknown;
+  round?: unknown;
+  type?: unknown;
+  templateId?: unknown;
+  variables?: unknown;
+}
+
+/** 3 hash の材料。テストと本送信が同じ関数から作る (ずれたら永久に 409 になる) */
+async function buildTestHashes(input: {
+  messageType: string;
+  content: string;
+  variables: Record<string, string>;
+  snapshots: ReturnType<typeof targetSnapshotOf>[];
+  counts: Record<string, number>;
+}): Promise<{ templateContentHash: string; variablesHash: string; targetsHash: string }> {
+  const [templateContentHash, variablesHash, targetsHash] = await Promise.all([
+    hashTemplateContent(input.messageType, input.content),
+    hashVariables(input.variables),
+    hashTargets(input.snapshots, input.counts),
+  ]);
+  return { templateContentHash, variablesHash, targetsHash };
+}
+
+/** 手入力変数は文字列だけを受ける (オブジェクトを混ぜると hash と展開がずれる) */
+function readVariables(raw: unknown): Record<string, string> | null {
+  if (raw == null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value !== 'string') return null;
+    out[key] = value;
+  }
+  return out;
+}
+
+interface RenderedTarget {
+  application: JukuNotifierApplication;
+  rendered: RenderedMessage;
+}
+
+/**
+ * テンプレートと変数の受け入れ検査 (テスト・本送信で同じものを通す)。
+ * 送信不能・文面が壊れる条件をここで全部落として、以降は「送れる本文」だけを扱う。
+ */
+function validateTemplateInput(
+  template: { message_type: string; message_content: string },
+  type: JukuNotificationTypeCode,
+  variables: Record<string, string>,
+): { success: false; error: string; code: string; data?: unknown } | null {
+  if (!isSupportedTemplateType(template.message_type)) {
+    return {
+      success: false,
+      error: `このテンプレートの形式 (${template.message_type}) では通知を送れません。テキストまたは Flex のテンプレートを選んでください`,
+      code: 'unsupported_template_type',
+    };
+  }
+
+  const forbidden = forbiddenVariablesIn(type, template.message_content);
+  if (forbidden.length > 0) {
+    return {
+      success: false,
+      error: `繰り上げ当選の文面では ${forbidden.map((k) => `{{${k}}}`).join(', ')} を使えません。期限は「ご連絡から 48 時間以内」の相対表現にしてください`,
+      code: 'forbidden_variable',
+      data: { forbidden },
+    };
+  }
+
+  // 空文字・空白だけの入力は未入力として扱う (置換自体は成功してしまうため、
+  // ここで止めないと氏名や期限が抜けた本文がそのまま届く)
+  const missing = missingVariableValues(template.message_content, variables);
+  if (missing.length > 0) {
+    return {
+      success: false,
+      error: `差し込み変数が未入力です: ${missing.join(', ')}`,
+      code: 'variables_missing',
+      data: { missing },
+    };
+  }
+  return null;
+}
+
+/** 宛先ごとに自動変数 + 手入力変数を展開する。展開できない宛先は送信させない */
+function renderForTargets(
+  ctx: NotificationContext,
+  sendable: JukuNotifierApplication[],
+  template: { message_type: string; message_content: string },
+  variables: Record<string, string>,
+): { rendered: RenderedTarget[]; missing: Array<{ applicationId: string; applicantName: string | null; keys: string[] }> } {
+  const rendered: RenderedTarget[] = [];
+  const missing: Array<{ applicationId: string; applicantName: string | null; keys: string[] }> = [];
+  for (const application of sendable) {
+    const result = renderTemplate(template.message_type, template.message_content, {
+      ...buildAutoVariables(application, ctx.classStats),
+      ...variables,
+    });
+    if (!result.ok || result.rendered.missing.length > 0) {
+      missing.push({
+        applicationId: application.id,
+        applicantName: application.applicantName,
+        keys: result.ok ? result.rendered.missing : [result.reason],
+      });
+      continue;
+    }
+    rendered.push({ application, rendered: result.rendered });
+  }
+  return { rendered, missing };
+}
+
+// POST /api/juku/notifications/test — テスト送信 (成功時に 3 hash を保存)
+juku.post('/api/juku/notifications/test', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const parsed = await readJsonBody<NotificationSendBody>(c);
+    if (!parsed.ok) return c.json(BAD_BODY, 400);
+    const body = parsed.body;
+    if (!isNotificationType(body.type)) {
+      return c.json({ success: false, error: '通知種別が不正です' }, 400);
+    }
+    if (typeof body.templateId !== 'string' || !body.templateId) {
+      return c.json({ success: false, error: 'templateId は必須です' }, 400);
+    }
+    const variables = readVariables(body.variables);
+    if (!variables) {
+      return c.json({ success: false, error: '差し込み変数は文字列で指定してください' }, 400);
+    }
+
+    const loaded = await loadNotificationContext(c.env.DB, {
+      cohort: body.cohort ?? null,
+      round: body.round ?? null,
+    });
+    if (!loaded.ok) return c.json({ success: false, error: loaded.error }, loaded.status);
+    const { ctx } = loaded;
+
+    const template = await getTemplateById(c.env.DB, body.templateId);
+    if (!template) return c.json({ success: false, error: 'Template not found' }, 404);
+
+    const invalid = validateTemplateInput(template, body.type, variables);
+    if (invalid) return c.json(invalid, 400);
+
+    const { classified, payload } = buildTypeSummary(ctx, body.type);
+
+    // 文面の確認は実際の宛先で行う。送信できる人がいなければ対象の先頭で代用し、
+    // それも無ければ変数なしで描く (この段階では ⑤ に進めないので実害はない)
+    const sample = classified.sendable[0] ?? classified.targets[0] ?? null;
+    const rendering = renderTemplate(template.message_type, template.message_content, {
+      ...(sample
+        ? buildAutoVariables(sample, ctx.classStats)
+        : { name: '', class: '', classTime: '', classSchedule: '' }),
+      ...variables,
+    });
+    if (!rendering.ok) {
+      return c.json(
+        {
+          success: false,
+          error:
+            rendering.reason === 'invalid_flex'
+              ? 'Flex テンプレートの JSON が壊れています。テンプレート管理で修正してください'
+              : 'このテンプレートの形式では通知を送れません',
+          code: rendering.reason,
+        },
+        400,
+      );
+    }
+    const preview = rendering.rendered;
+
+    const recipients = await listTestRecipients(c.env.DB, ctx.lineAccountId);
+    if (recipients.length === 0) {
+      return c.json(
+        {
+          success: false,
+          error: 'テスト送信先が設定されていません (LINEアカウント設定で登録してください)',
+          code: 'no_test_recipients',
+        },
+        400,
+      );
+    }
+
+    const account = await getLineAccountById(c.env.DB, ctx.lineAccountId);
+    const accessToken = account?.channel_access_token ?? c.env.LINE_CHANNEL_ACCESS_TOKEN;
+    const { LineClient } = await import('@line-crm/line-sdk');
+    const { buildMessage } = await import('../services/step-delivery.js');
+    const lineClient = new LineClient(accessToken);
+
+    // text だけ本文の先頭にテスト表示を足す (Flex は構造を壊さないため素のまま)。
+    // 既存のテスト配信 (broadcasts) と同じ扱い
+    const testContent =
+      preview.messageType === 'text' ? `【テスト送信】\n${preview.content}` : preview.content;
+    const message = buildMessage(preview.messageType, testContent);
+
+    const results: Array<{ friendId: string; displayName: string | null; ok: boolean; error: string | null }> = [];
+    let sent = 0;
+    let failed = 0;
+    for (const recipient of recipients) {
+      try {
+        await lineClient.pushMessage(recipient.line_user_id, [message]);
+        sent += 1;
+        results.push({ friendId: recipient.id, displayName: recipient.display_name, ok: true, error: null });
+        await c.env.DB.prepare(
+          `INSERT INTO messages_log
+             (id, friend_id, direction, message_type, content, broadcast_id, scenario_step_id,
+              delivery_type, source, line_account_id, created_at)
+           VALUES (?, ?, 'outgoing', ?, ?, NULL, NULL, 'test', 'juku_notification', ?, ?)`,
+        )
+          .bind(
+            crypto.randomUUID(),
+            recipient.id,
+            preview.messageType,
+            testContent,
+            ctx.lineAccountId,
+            toJstString(new Date()),
+          )
+          .run();
+      } catch (err) {
+        failed += 1;
+        results.push({
+          friendId: recipient.id,
+          displayName: recipient.display_name,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // 「1 件も届いていないテスト」でゲートを開けない (screens §4-4 ガード③)
+    const success = sent >= 1 && failed === 0;
+    if (success) {
+      const hashes = await buildTestHashes({
+        messageType: template.message_type,
+        content: template.message_content,
+        variables,
+        snapshots: classified.sendable.map(targetSnapshotOf),
+        counts: payload.counts,
+      });
+      await saveJukuNotificationTest(c.env.DB, {
+        cohort: ctx.cohort,
+        round: ctx.round,
+        type: body.type,
+        templateId: template.id,
+        templateContentHash: hashes.templateContentHash,
+        variablesHash: hashes.variablesHash,
+        targetsHash: hashes.targetsHash,
+        actorStaffId: actorOf(c).actorStaffId,
+      });
+    }
+
+    return c.json({
+      success: true,
+      data: { sent, failed, results, testPassed: success, testedAt: toJstString(new Date()) },
+    });
+  } catch (err) {
+    console.error('POST /api/juku/notifications/test error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+async function listTestRecipients(
+  db: D1Database,
+  lineAccountId: string,
+): Promise<Array<{ id: string; line_user_id: string; display_name: string | null }>> {
+  const raw = await getAccountSetting(db, lineAccountId, 'test_recipients');
+  if (!raw) return [];
+  let friendIds: string[] = [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) friendIds = parsed.filter((v): v is string => typeof v === 'string');
+  } catch {
+    return [];
+  }
+  if (friendIds.length === 0) return [];
+  const placeholders = friendIds.map(() => '?').join(',');
+  const result = await db
+    .prepare(
+      `SELECT id, line_user_id, display_name FROM friends WHERE id IN (${placeholders})`,
+    )
+    .bind(...friendIds)
+    .all<{ id: string; line_user_id: string; display_name: string | null }>();
+  return result.results.filter((row) => Boolean(row.line_user_id));
+}
+
+// POST /api/juku/notifications/send — 本送信 (サーバー側ゲート → run claim → 宛先ループ)
+juku.post('/api/juku/notifications/send', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const parsed = await readJsonBody<NotificationSendBody>(c);
+    if (!parsed.ok) return c.json(BAD_BODY, 400);
+    const body = parsed.body;
+    if (!isNotificationType(body.type)) {
+      return c.json({ success: false, error: '通知種別が不正です' }, 400);
+    }
+    if (typeof body.templateId !== 'string' || !body.templateId) {
+      return c.json({ success: false, error: 'templateId は必須です' }, 400);
+    }
+    const variables = readVariables(body.variables);
+    if (!variables) {
+      return c.json({ success: false, error: '差し込み変数は文字列で指定してください' }, 400);
+    }
+
+    const loaded = await loadNotificationContext(c.env.DB, {
+      cohort: body.cohort ?? null,
+      round: body.round ?? null,
+    });
+    if (!loaded.ok) return c.json({ success: false, error: loaded.error }, loaded.status);
+    const { ctx } = loaded;
+    const type = body.type;
+
+    const template = await getTemplateById(c.env.DB, body.templateId);
+    if (!template) return c.json({ success: false, error: 'Template not found' }, 404);
+
+    const invalid = validateTemplateInput(template, type, variables);
+    if (invalid) return c.json(invalid, 400);
+
+    const { classified, payload } = buildTypeSummary(ctx, type);
+
+    // ② 当選系は期内の定員超過ゼロが前提 (spec §7.4.2)
+    if (isCapacityBlocked(type, ctx.overCapacityClasses)) {
+      return c.json(
+        {
+          success: false,
+          error: `定員を超えているクラスがあります (${ctx.overCapacityClasses.join(', ')})。配席を解消してから送信してください`,
+          code: 'capacity_over',
+          data: { overCapacityClasses: ctx.overCapacityClasses },
+        },
+        409,
+      );
+    }
+
+    // ① 直近テストの 3 hash と現在値の一致 (テスト後の変更を検知する)
+    const hashes = await buildTestHashes({
+      messageType: template.message_type,
+      content: template.message_content,
+      variables,
+      snapshots: classified.sendable.map(targetSnapshotOf),
+      counts: payload.counts,
+    });
+    const test = await getLatestJukuNotificationTest(c.env.DB, {
+      cohort: ctx.cohort,
+      round: ctx.round,
+      type,
+    });
+    const mismatch = testMismatchOf(test, template.id, hashes);
+    if (mismatch) {
+      return c.json(
+        {
+          success: false,
+          error:
+            test == null
+              ? 'テスト送信を実行すると送信できます'
+              : 'テスト送信のあとで内容・対象が変わりました。テストからやり直してください',
+          code: 'test_required',
+          data: { mismatch },
+        },
+        409,
+      );
+    }
+
+    const { rendered, missing } = renderForTargets(ctx, classified.sendable, template, variables);
+    if (missing.length > 0) {
+      return c.json(
+        {
+          success: false,
+          error: '差し込み変数を展開できない応募者がいます',
+          code: 'variables_missing',
+          data: { missing },
+        },
+        400,
+      );
+    }
+
+    // ③ run claim。running が残っていれば 409 + 未確定宛先一覧への導線を返す
+    const actor = actorOf(c);
+    const snapshots = rendered.map((target) => targetSnapshotOf(target.application));
+    const claim = await claimJukuNotificationRun(c.env.DB, {
+      cohort: ctx.cohort,
+      round: ctx.round,
+      type,
+      variableValues: JSON.stringify(variables),
+      expectedTargets: snapshots,
+      actorStaffId: actor.actorStaffId,
+      actorName: actor.actorName,
+    });
+    if (!claim.ok) {
+      const running = claim.run;
+      return c.json(
+        {
+          success: false,
+          error: '前回の送信がまだ終わっていません。未確定の宛先を解消してから実行してください',
+          code: 'run_running',
+          data: running
+            ? serializeRun(running, await evaluateNotificationRun(c.env.DB, running), ctx)
+            : null,
+        },
+        409,
+      );
+    }
+
+    const { outcomes, abortedByCapacity } = await executeNotificationSend(
+      { DB: c.env.DB, LINE_CHANNEL_ACCESS_TOKEN: c.env.LINE_CHANNEL_ACCESS_TOKEN },
+      {
+        runId: claim.run.id,
+        cohort: ctx.cohort,
+        type,
+        templateId: template.id,
+        lineAccountId: ctx.lineAccountId,
+        accessToken:
+          (await getLineAccountById(c.env.DB, ctx.lineAccountId))?.channel_access_token ??
+          c.env.LINE_CHANNEL_ACCESS_TOKEN,
+        actorStaffId: actor.actorStaffId,
+        actorName: actor.actorName,
+        targets: rendered.map((target) => ({
+          application: target.application,
+          rendered: target.rendered,
+        })),
+      },
+    );
+
+    // 送信中に定員超過を検知して打ち切った run は、残りが未着手のまま残るので
+    // 完了評価では閉じられない。ここで failed に確定させ、次の送信を塞がない
+    if (abortedByCapacity.length > 0) {
+      await finalizeJukuNotificationRun(c.env.DB, claim.run.id, 'failed');
+    }
+    const evaluated = await evaluateNotificationRun(c.env.DB, claim.run);
+    return c.json({
+      success: true,
+      data: {
+        runId: claim.run.id,
+        runStatus: abortedByCapacity.length > 0 ? 'failed' : (evaluated.finalized ?? 'running'),
+        abortedByCapacity,
+        outcomes,
+        counts: {
+          success: outcomes.filter((o) => o.result === 'success').length,
+          failed: outcomes.filter((o) => o.result === 'failed').length,
+          unknown: outcomes.filter((o) => o.result === 'unknown').length,
+          skipped: outcomes.filter((o) => o.result === 'skipped').length,
+        },
+      },
+    });
+  } catch (err) {
+    console.error('POST /api/juku/notifications/send error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+/** どの hash がずれたか。UI が「何をやり直すか」を言えるように内訳で返す */
+function testMismatchOf(
+  test: { template_id: string | null; template_content_hash: string; variables_hash: string; targets_hash: string } | null,
+  templateId: string,
+  hashes: { templateContentHash: string; variablesHash: string; targetsHash: string },
+): string[] | null {
+  if (!test) return ['untested'];
+  const mismatch: string[] = [];
+  if (test.template_id !== templateId) mismatch.push('template');
+  if (test.template_content_hash !== hashes.templateContentHash) mismatch.push('content');
+  if (test.variables_hash !== hashes.variablesHash) mismatch.push('variables');
+  if (test.targets_hash !== hashes.targetsHash) mismatch.push('targets');
+  return mismatch.length > 0 ? mismatch : null;
+}
+
+// POST /api/juku/notifications/runs/:id/close — クラッシュした run の手動クローズ
+juku.post('/api/juku/notifications/runs/:id/close', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const run = await getJukuNotificationRunById(c.env.DB, id);
+    if (!run) return c.json({ success: false, error: 'Run not found' }, 404);
+
+    const result = await closeJukuNotificationRun(c.env.DB, id);
+    if (!result.ok) {
+      if (result.reason === 'not_running') {
+        return c.json(
+          { success: false, error: 'この実行は既に終了しています', code: 'not_running' },
+          409,
+        );
+      }
+      return c.json(
+        {
+          success: false,
+          error: '結果が確定していない宛先が残っています。先に成功 / 失敗を記録してください',
+          code: 'unresolved_targets',
+          data: {
+            unresolved: result.unresolved.map((row) => ({
+              notificationId: row.id,
+              applicationId: row.application_id,
+              result: row.result,
+            })),
+          },
+        },
+        409,
+      );
+    }
+    return c.json({ success: true, data: { runId: id, status: 'failed' } });
+  } catch (err) {
+    console.error('POST /api/juku/notifications/runs/:id/close error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/juku/notifications/:id/resolve — 結果不明 (と残留 sending) の手動解消
+juku.post('/api/juku/notifications/:id/resolve', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const parsed = await readJsonBody<{ result?: unknown }>(c);
+    if (!parsed.ok) return c.json(BAD_BODY, 400);
+    const result = parsed.body.result;
+    if (result !== 'success' && result !== 'failed') {
+      return c.json({ success: false, error: "result は 'success' / 'failed' で指定してください" }, 400);
+    }
+
+    const notification = await c.env.DB.prepare(
+      `SELECT * FROM juku_notifications WHERE id = ?`,
+    )
+      .bind(id)
+      .first<JukuNotificationRow>();
+    if (!notification) return c.json({ success: false, error: 'Notification not found' }, 404);
+    if (notification.result !== 'unknown' && notification.result !== 'sending') {
+      return c.json(
+        { success: false, error: 'この通知は既に結果が確定しています', code: 'already_resolved' },
+        409,
+      );
+    }
+
+    const application = await getJukuApplicationById(c.env.DB, notification.application_id);
+
+    // 成功として記録するときは、claim 時のスナップショット (実際に送った宛先) と
+    // 展開済み本文で messages_log を復元する。テンプレートが後から編集されても
+    // 個別トーク履歴には送った本文が残る
+    const canLog =
+      result === 'success' &&
+      Boolean(notification.sent_friend_id) &&
+      Boolean(notification.rendered_content) &&
+      Boolean(application);
+
+    const { applied } = await resolveJukuNotificationManually(c.env.DB, {
+      id,
+      result,
+      messagesLog: canLog
+        ? {
+            friendId: notification.sent_friend_id!,
+            lineAccountId: application!.line_account_id,
+            messageType: notification.rendered_message_type ?? 'text',
+            content: notification.rendered_content!,
+          }
+        : null,
+      promotionDeadline:
+        result === 'success' && notification.type === 'promoted' && application
+          ? { applicationId: application.id, deadline: promotionDeadlineFrom(new Date()) }
+          : null,
+      actorStaffId: actorOf(c).actorStaffId,
+      actorName: actorOf(c).actorName,
+    });
+
+    if (!applied) {
+      return c.json(
+        {
+          success: false,
+          error: '他の操作と競合しました。最新の状態を確認してから再実行してください',
+          code: 'conflict',
+        },
+        409,
+      );
+    }
+    return c.json({ success: true, data: { notificationId: id, result } });
+  } catch (err) {
+    console.error('POST /api/juku/notifications/:id/resolve error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// POST /api/juku/applications/:id/alt-contact — 代替連絡の記録 (§4.1)
+juku.post('/api/juku/applications/:id/alt-contact', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const parsed = await readJsonBody<{ type?: string; expectedRev?: string }>(c);
+    if (!parsed.ok) return c.json(BAD_BODY, 400);
+    const body = parsed.body;
+    if (!isNotificationType(body.type)) {
+      return c.json({ success: false, error: '通知種別が不正です' }, 400);
+    }
+    if (typeof body.expectedRev !== 'string' || !body.expectedRev) {
+      return c.json({ success: false, error: 'expectedRev は必須です' }, 400);
+    }
+
+    const application = await getJukuApplicationById(c.env.DB, id);
+    if (!application) {
+      return c.json({ success: false, error: 'Application not found' }, 404);
+    }
+
+    const result = await recordJukuAltContact(c.env.DB, {
+      applicationId: id,
+      type: body.type,
+      expectedRev: body.expectedRev,
+      // 繰り上げ当選は代替連絡の記録時点から 48h を起算する (spec §7.4.1 T8)
+      promotionDeadline: body.type === 'promoted' ? promotionDeadlineFrom(new Date()) : null,
+      actorStaffId: actorOf(c).actorStaffId,
+      actorName: actorOf(c).actorName,
+      // 新規記録は種別の対象状態にある応募にだけ許す。落選者に当選通知の
+      // 代替連絡を記録できると、通知記録と選考状態が食い違ったまま消化済みになる
+      // (既に送信失敗の記録がある応募は、その後の状態変更後でも追記できる)
+      requiredStatus: NOTIFICATION_TARGET_STATUS[body.type],
+    });
+
+    const latest = (await getJukuApplicationWithAnswers(c.env.DB, id))!;
+    if (!result.ok) {
+      if (result.reason === 'already_recorded') {
+        return c.json(
+          {
+            success: false,
+            error:
+              result.current.result === 'success'
+                ? 'この通知は既に送信済みです'
+                : '送信の結果が確定していません。先に成功 / 失敗を記録してください',
+            code: 'already_recorded',
+            data: { notificationId: result.current.id, result: result.current.result },
+          },
+          409,
+        );
+      }
+      if (result.reason === 'status_mismatch') {
+        return c.json(
+          {
+            success: false,
+            error: `この応募は「${NOTIFICATION_TARGET_STATUS[body.type]}」ではないため、この種別の代替連絡を記録できません`,
+            code: 'status_mismatch',
+            data: { currentStatus: result.currentStatus },
+          },
+          400,
+        );
+      }
+      return c.json(
+        {
+          success: false,
+          error: '他の操作と競合しました。最新の状態を確認してから再実行してください',
+          code: 'conflict',
+          data: serializeApplicationState(latest),
+        },
+        409,
+      );
+    }
+
+    return c.json({ success: true, data: serializeApplicationState(latest) });
+  } catch (err) {
+    console.error('POST /api/juku/applications/:id/alt-contact error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
 
 export { juku };
