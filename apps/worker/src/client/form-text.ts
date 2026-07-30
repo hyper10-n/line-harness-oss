@@ -10,6 +10,7 @@
  *   ・ で始まる行 (連続)      → 箇条書き
  *   ※ で始まる行 (連続)      → 注記
  *   「キー：値」が 2 行以上連続 → キーバリュー表
+ *   「A｜B｜C」(全角の縦棒区切り 3 セル以上) が 2 行以上連続 → 一覧表 (クラス開催日程など)
  *   それ以外                  → 段落 (連続行は 1 段落にまとめる)
  *
  * 規約に合致しない行は必ず段落として残す。マーカー以外の文字を落とさないこと
@@ -26,7 +27,8 @@ export type DescriptionBlock =
   | { kind: 'paragraph'; lines: string[] }
   | { kind: 'list'; items: string[] }
   | { kind: 'note'; lines: string[] }
-  | { kind: 'keyValue'; rows: KeyValueRow[] };
+  | { kind: 'keyValue'; rows: KeyValueRow[] }
+  | { kind: 'table'; rows: string[][] };
 
 /** キーバリュー表とみなす最小の連続行数。1 行だけの「キー：値」は文章の一部 */
 const KEY_VALUE_MIN_ROWS = 2;
@@ -46,6 +48,26 @@ const LINE_BREAK = /\\n|\r\n|\r|\n/;
 const HEADING_PATTERN = /^【([^】]*)】(.*)$/;
 const LIST_PATTERN = /^・(.*)$/;
 const NOTE_PATTERN = /^※/;
+
+/** 一覧表の区切りは全角の縦棒のみ (クラス選択肢の「A1｜月曜…｜10/5…」表記に合わせる) */
+const TABLE_SEPARATOR = '｜';
+
+/** 一覧表とみなす最小の連続行数。1 行だけの縦棒入りは文章の一部 */
+const TABLE_MIN_ROWS = 2;
+
+/** 1 行に要る最小セル数。「AとBの比較｜補足」のような 2 セルは文章とみなす */
+const TABLE_MIN_CELLS = 3;
+
+function splitTableCells(line: string): string[] {
+  // セル両端の空白は splitKeyValue の key/value と同じ扱いで落とす (整形であって
+  // 本文の欠落とはみなさない。忠実性テストも空白は比較対象から除外している)
+  return line.split(TABLE_SEPARATOR).map((cell) => cell.trim());
+}
+
+function isTableLine(line: string): boolean {
+  const cells = splitTableCells(line);
+  return cells.length >= TABLE_MIN_CELLS && cells.every((cell) => cell !== '');
+}
 
 function splitKeyValue(line: string): KeyValueRow {
   const index = line.indexOf(KEY_VALUE_SEPARATOR);
@@ -75,6 +97,8 @@ export function parseDescriptionBlocks(text: string): DescriptionBlock[] {
   let note: string[] = [];
   /** 「キー：値」候補の保留行。連続数が確定するまで段落かどうか決められない */
   let keyValue: string[] = [];
+  /** 一覧表候補の保留行。keyValue と同じく連続数の確定を待つ */
+  let table: string[] = [];
 
   function flushParagraph(): void {
     if (paragraph.length === 0) return;
@@ -107,7 +131,21 @@ export function parseDescriptionBlocks(text: string): DescriptionBlock[] {
     keyValue = [];
   }
 
+  /** 連続数が足りない縦棒行も同様に段落へ戻す */
+  function flushTable(): void {
+    if (table.length === 0) return;
+    if (table.length < TABLE_MIN_ROWS) {
+      paragraph.push(...table);
+      table = [];
+      return;
+    }
+    flushParagraph();
+    blocks.push({ kind: 'table', rows: table.map(splitTableCells) });
+    table = [];
+  }
+
   function flushAll(): void {
+    flushTable();
     flushKeyValue();
     flushParagraph();
     flushList();
@@ -132,6 +170,7 @@ export function parseDescriptionBlocks(text: string): DescriptionBlock[] {
 
     const listItem = LIST_PATTERN.exec(line);
     if (listItem) {
+      flushTable();
       flushKeyValue();
       flushParagraph();
       flushNote();
@@ -141,6 +180,7 @@ export function parseDescriptionBlocks(text: string): DescriptionBlock[] {
     }
 
     if (NOTE_PATTERN.test(line)) {
+      flushTable();
       flushKeyValue();
       flushParagraph();
       flushList();
@@ -149,13 +189,23 @@ export function parseDescriptionBlocks(text: string): DescriptionBlock[] {
       continue;
     }
 
+    if (isTableLine(line)) {
+      flushKeyValue();
+      flushList();
+      flushNote();
+      table.push(line);
+      continue;
+    }
+
     if (isKeyValueLine(line)) {
+      flushTable();
       flushList();
       flushNote();
       keyValue.push(line);
       continue;
     }
 
+    flushTable();
     flushKeyValue();
     flushList();
     flushNote();
@@ -203,6 +253,15 @@ function renderBlock(block: DescriptionBlock): string {
             `<div class="fd-kv-row"><dt>${escapeHtml(row.key)}</dt><dd>${escapeHtml(row.value)}</dd></div>`,
         )
         .join('')}</dl>`;
+    case 'table':
+      // 先頭セルをバッジ (クラス名など)、2 セル目を主情報、残りを補足として描画する
+      return `<div class="fd-sched">${block.rows
+        .map((cells) => {
+          const [head, main, ...rest] = cells;
+          const detail = rest.join(TABLE_SEPARATOR);
+          return `<div class="fd-sched-row"><span class="fd-sched-badge">${escapeHtml(head)}</span><span class="fd-sched-body"><span class="fd-sched-main">${escapeHtml(main)}</span>${detail ? `<span class="fd-sched-detail">${escapeHtml(detail)}</span>` : ''}</span></div>`;
+        })
+        .join('')}</div>`;
     case 'paragraph':
       return `<p class="fd-para">${block.lines.map((line) => escapeHtml(line)).join('<br>')}</p>`;
   }

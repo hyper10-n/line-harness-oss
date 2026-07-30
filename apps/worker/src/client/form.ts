@@ -502,6 +502,17 @@ function injectStyles(): void {
       color: #4a4a4a; background: #F4F9F6; margin: 0;
     }
     .fd-kv-row dd { padding: 9px 10px; font-size: 14px; font-weight: 600; line-height: 1.6; color: #222; margin: 0; }
+    .fd-sched { margin: 0 0 12px; border: 1px solid #e8e8e8; border-radius: 10px; overflow: hidden; background: #fff; }
+    .fd-sched-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-bottom: 1px solid #eee; }
+    .fd-sched-row:last-child { border-bottom: none; }
+    .fd-sched-badge {
+      flex: none; min-width: 36px; text-align: center; padding: 4px 7px;
+      font-size: 13px; font-weight: 800; letter-spacing: 0.02em; line-height: 1.4;
+      color: #067a38; background: #eaf8f0; border-radius: 8px;
+    }
+    .fd-sched-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+    .fd-sched-main { font-size: 13.5px; font-weight: 700; line-height: 1.5; color: #222; }
+    .fd-sched-detail { font-size: 12.5px; line-height: 1.5; color: #777; font-variant-numeric: tabular-nums; }
     .form-field-description > :last-child, .form-section-desc > :last-child { margin-bottom: 0; }
     .form-field-description > :first-child, .form-section-desc > :first-child { margin-top: 0; }
     .form-progress { margin-bottom: 18px; }
@@ -510,6 +521,7 @@ function injectStyles(): void {
     .form-progress-meta { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 7px; }
     .form-progress-text { font-size: 12px; font-weight: 600; color: #555; margin: 0; text-align: right; white-space: nowrap; }
     .form-autosave-note { font-size: 12px; line-height: 1.6; color: #888; margin: 0; }
+    .form-autosave-note.is-preview { color: #b45309; font-weight: 700; }
     .form-resume-note {
       display: flex; align-items: flex-start; gap: 8px; margin-bottom: 14px;
       padding: 10px 12px; background: #EAF9F0; border: 1px solid #BFE9D1; border-radius: 10px;
@@ -640,14 +652,17 @@ function render(): void {
       }
 
       try {
-        await apiCall(`/api/forms/${formDef.id}/partial`, {
-          method: 'POST',
-          body: JSON.stringify({
-            lineUserId: state.profile?.userId,
-            friendId: state.friendId,
-            data: surveyData,
-          }),
-        });
+        // プレビューでは metadata を汚さない (ページ遷移だけさせる)
+        if (!IS_PREVIEW_MODE) {
+          await apiCall(`/api/forms/${formDef.id}/partial`, {
+            method: 'POST',
+            body: JSON.stringify({
+              lineUserId: state.profile?.userId,
+              friendId: state.friendId,
+              data: surveyData,
+            }),
+          });
+        }
       } catch { /* non-blocking */ }
 
       // Transition to page 2
@@ -755,7 +770,11 @@ function renderSectionedForm(): void {
       <div class="form-progress">
         <div class="form-progress-track"><div class="form-progress-fill" style="width:${progress}%"></div></div>
         <div class="form-progress-meta">
-          <p class="form-autosave-note">入力内容は自動保存されます。途中で閉じても続きから再開できます</p>
+          ${
+            IS_PREVIEW_MODE
+              ? '<p class="form-autosave-note is-preview">プレビュー表示中 — 入力チェック・自動保存・送信は無効です</p>'
+              : '<p class="form-autosave-note">入力内容は自動保存されます。途中で閉じても続きから再開できます</p>'
+          }
           <p class="form-progress-text">${sectionIndex + 1} / ${sections.length}</p>
         </div>
       </div>
@@ -765,8 +784,8 @@ function renderSectionedForm(): void {
         <p class="form-error-msg" id="section-error" hidden></p>
         <div class="form-nav">
           ${sectionIndex > 0 ? '<button type="button" class="back-btn" id="backBtn">戻る</button>' : ''}
-          <button type="submit" class="submit-btn" id="${isLast ? 'submitBtn' : 'nextBtn'}">
-            ${isLast ? '送信する' : '次へ →'}
+          <button type="submit" class="submit-btn" id="${isLast ? 'submitBtn' : 'nextBtn'}"${isLast && IS_PREVIEW_MODE ? ' disabled' : ''}>
+            ${isLast ? (IS_PREVIEW_MODE ? '送信する (プレビューでは無効)' : '送信する') : '次へ →'}
           </button>
         </div>
       </form>
@@ -793,7 +812,8 @@ function renderSectionedForm(): void {
   document.getElementById('section-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const values = collectSectionValues(section);
-    const error = validateSection(section, values);
+    // プレビューは全セクションを見て回るのが目的なので、未入力のまま進める
+    const error = IS_PREVIEW_MODE ? null : validateSection(section, values);
     if (error) {
       showSectionError(error.message);
       document
@@ -804,6 +824,8 @@ function renderSectionedForm(): void {
     }
     Object.assign(state.answers, values);
     if (isLast) {
+      // ボタンは disabled だが、Enter 送信などの経路もここで確実に止める
+      if (IS_PREVIEW_MODE) return;
       void submitSectionedForm();
     } else {
       void advanceSection(sectionIndex + 1);
@@ -911,11 +933,18 @@ function validateSection(
   return null;
 }
 
+/**
+ * 閲覧プレビュー (?preview=1)。運営がフォームの文面と見た目を確認するためのモードで、
+ * 必須検証なしで全セクションを行き来できる。送信は無効、ドラフトも読み書きしない
+ * (プレビューで実データに痕跡を残さない)。応募者に配るリンクには付けない
+ */
+const IS_PREVIEW_MODE = new URLSearchParams(window.location.search).get('preview') === '1';
+
 // ── ドラフト (離脱 → 再開) ────────────────────────────────────────────────────
 
 async function loadDraft(): Promise<void> {
   const { formDef } = state;
-  if (!formDef) return;
+  if (!formDef || IS_PREVIEW_MODE) return;
   try {
     const res = await apiCall(`/api/forms/${formDef.id}/draft`, { headers: authHeaders() });
     if (!res.ok) return;
@@ -1018,7 +1047,9 @@ function stopDraftSaving(): void {
 
 async function saveDraft(): Promise<void> {
   const { formDef } = state;
-  if (!formDef || state.submitted) return;
+  // IS_PREVIEW_MODE はここが本丸 — debounce (scheduleDraftSave) だけでなく
+  // セクション送り (advanceSection → queueDraftSave) もこの関数に合流する
+  if (!formDef || state.submitted || IS_PREVIEW_MODE) return;
   const body = draftBody();
   // 送信を始める前に下ろす。応答待ちの間に入った入力が「保存済み」に
   // 巻き込まれて消えないようにするため (その入力は再び dirty を立てる)
@@ -1060,7 +1091,7 @@ function captureCurrentSection(): void {
  * 未完成の値でもそのまま保存する (検証は送信時に行う)
  */
 function scheduleDraftSave(): void {
-  if (state.submitted) return;
+  if (state.submitted || IS_PREVIEW_MODE) return;
   draftDirty = true;
   if (draftDebounceTimer !== null) clearTimeout(draftDebounceTimer);
   draftDebounceTimer = setTimeout(() => {
@@ -1076,7 +1107,7 @@ function scheduleDraftSave(): void {
  */
 function flushDraftOnExit(): void {
   const { formDef } = state;
-  if (!formDef || state.sections.length === 0 || state.submitted) return;
+  if (!formDef || state.sections.length === 0 || state.submitted || IS_PREVIEW_MODE) return;
   captureCurrentSection();
   if (!draftDirty) return;
   if (draftDebounceTimer !== null) {
@@ -1223,7 +1254,8 @@ function retryAfterSeconds(res: Response): number {
  */
 async function attemptClosedFormRecovery(): Promise<boolean> {
   const { formDef } = state;
-  if (!formDef) return false;
+  // プレビューで復元再送を走らせると、保留中の冪等キーで応募が完遂してしまう
+  if (!formDef || IS_PREVIEW_MODE) return false;
 
   const idempotencyKey = peekIdempotencyKey(formDef.id);
   if (!idempotencyKey) return false;
@@ -1532,6 +1564,11 @@ function validateForm(): string | null {
 
 async function submitForm(): Promise<void> {
   if (state.submitting || !state.formDef) return;
+  // 非セクション型にはプレビュー用の UI を用意していないが、実送信だけは確実に止める
+  if (IS_PREVIEW_MODE) {
+    showFieldError('プレビュー表示中のため送信できません');
+    return;
+  }
 
   const validationError = validateForm();
   if (validationError) {
@@ -2002,9 +2039,10 @@ export async function initForm(formId: string | null): Promise<void> {
 
     // Silent UUID linking (best-effort, so friend metadata saves correctly)。
     // profile が取れないときは送らない — 非セクション型はこの直後に打ち切るので、
-    // 従来 (getProfile 失敗 = 即エラー画面) と同じく紐づけを発火させないため
+    // 従来 (getProfile 失敗 = 即エラー画面) と同じく紐づけを発火させないため。
+    // プレビュー (運営の閲覧) では紐づけ・ユーザー作成の副作用を起こさない
     const rawIdToken = safeIdToken();
-    if (rawIdToken && profile) {
+    if (!IS_PREVIEW_MODE && rawIdToken && profile) {
       apiCall('/api/liff/link', {
         method: 'POST',
         body: JSON.stringify({
@@ -2106,15 +2144,18 @@ export async function initForm(formId: string | null): Promise<void> {
 
     render();
 
-    // Record form open event (fire-and-forget)
-    apiCall(`/api/forms/${state.formDef!.id}/opened`, {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        lineUserId: state.profile?.userId,
-        friendId: state.friendId,
-      }),
-    }).catch(() => { /* silent */ });
+    // Record form open event (fire-and-forget)。プレビュー (運営の閲覧) は
+    // 開封集計に混ぜない
+    if (!IS_PREVIEW_MODE) {
+      apiCall(`/api/forms/${state.formDef!.id}/opened`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          lineUserId: state.profile?.userId,
+          friendId: state.friendId,
+        }),
+      }).catch(() => { /* silent */ });
+    }
   } catch (err) {
     renderFormError(err instanceof Error ? err.message : 'エラーが発生しました');
   }

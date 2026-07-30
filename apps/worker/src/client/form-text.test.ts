@@ -29,6 +29,8 @@ function collectText(blocks: DescriptionBlock[]): string {
           return block.items.join('');
         case 'keyValue':
           return block.rows.map((row) => `${row.key}：${row.value}`).join('');
+        case 'table':
+          return block.rows.map((cells) => cells.join('｜')).join('');
       }
     })
     .join('');
@@ -62,7 +64,7 @@ function assertNoTextLoss(input: string): void {
 
 /** レンダラー自身が出すタグを取り除いた残り。ここに山括弧が残れば漏れている */
 function residualAfterOwnTags(html: string): string {
-  return html.replace(/<\/?(?:div|h3|p|ul|li|dl|dt|dd|br)(?: class="[a-z-]+")?>/g, '');
+  return html.replace(/<\/?(?:div|h3|p|ul|li|dl|dt|dd|br|span)(?: class="[a-z-]+")?>/g, '');
 }
 
 const REAL_DESCRIPTIONS: string[] = (formFieldsDoc.fields as Array<{ description?: string }>)
@@ -165,6 +167,38 @@ describe('parseDescriptionBlocks', () => {
     ]);
   });
 
+  test('全角縦棒 3 セル以上の行が 2 行以上連続する場合は一覧表になるべき', () => {
+    expect(
+      parseDescriptionBlocks('A1｜月曜12:00〜13:15｜10/5・10/19・11/2・11/16\nA2｜月曜12:00〜13:15｜10/12・10/26・11/9・11/30'),
+    ).toEqual<DescriptionBlock[]>([
+      {
+        kind: 'table',
+        rows: [
+          ['A1', '月曜12:00〜13:15', '10/5・10/19・11/2・11/16'],
+          ['A2', '月曜12:00〜13:15', '10/12・10/26・11/9・11/30'],
+        ],
+      },
+    ]);
+  });
+
+  test('縦棒入りの行が 1 行だけなら段落に混ぜるべき', () => {
+    expect(parseDescriptionBlocks('前の文章です。\nA1｜月曜｜10/5\n次の文章です。')).toEqual<DescriptionBlock[]>([
+      { kind: 'paragraph', lines: ['前の文章です。', 'A1｜月曜｜10/5', '次の文章です。'] },
+    ]);
+  });
+
+  test('縦棒が 1 つ (2 セル) の行は一覧表にせず段落にすべき', () => {
+    expect(parseDescriptionBlocks('AとBの比較｜補足\nCとDの比較｜補足')).toEqual<DescriptionBlock[]>([
+      { kind: 'paragraph', lines: ['AとBの比較｜補足', 'CとDの比較｜補足'] },
+    ]);
+  });
+
+  test('空セルを含む縦棒行は一覧表にせず段落にすべき', () => {
+    expect(parseDescriptionBlocks('A1｜｜10/5\nA2｜｜10/12')).toEqual<DescriptionBlock[]>([
+      { kind: 'paragraph', lines: ['A1｜｜10/5', 'A2｜｜10/12'] },
+    ]);
+  });
+
   test('連続する平文は 1 段落にまとめ、空行で段落を分けるべき', () => {
     expect(parseDescriptionBlocks('一行目です。\n二行目です。\n\n次の段落です。')).toEqual<DescriptionBlock[]>([
       { kind: 'paragraph', lines: ['一行目です。', '二行目です。'] },
@@ -255,6 +289,17 @@ describe('renderDescriptionHtml のエスケープ (XSS)', () => {
     expect(html).toBe('<div class="form-field-description"><p class="fd-para">&lt;script&gt;alert(1)&lt;/script&gt;</p></div>');
   });
 
+  test('一覧表の全セルをエスケープすべき', () => {
+    const html = renderDescriptionHtml(
+      '<b>A1</b>｜月曜"12:00"｜<i>10/5</i>\nA2｜月曜｜10/12',
+      'form-field-description',
+    );
+    expect(html).toContain('&lt;b&gt;A1&lt;/b&gt;');
+    expect(html).toContain('月曜&quot;12:00&quot;');
+    expect(html).toContain('&lt;i&gt;10/5&lt;/i&gt;');
+    expect(residualAfterOwnTags(html)).not.toMatch(/[<>"]/);
+  });
+
   test('キーバリュー表の key / value 双方をエスケープすべき', () => {
     const html = renderDescriptionHtml('"x>：<b>値</b>\n各回：75分', 'form-field-description');
     expect(html).toContain('<dt>&quot;x&gt;</dt>');
@@ -309,6 +354,8 @@ describe('欠落ゼロ (構造化しても本文が消えない)', () => {
         '',
         'キー1：値1',
         'キー2：値2',
+        'A1｜月曜12:00〜13:15｜10/5・10/19',
+        'A2｜月曜12:00〜13:15｜10/12・10/26',
       ].join('\n'),
     );
   });

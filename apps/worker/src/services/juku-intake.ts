@@ -321,6 +321,31 @@ async function ensureTagScenarioEnrollment(
   }
 }
 
+/** 応募控えの組み立て。失敗しても受付確認自体は送るので、例外は空文字に落とす */
+async function buildReceiptSafely(
+  db: D1Database,
+  input: JukuIntakeInput,
+  application: JukuApplicationRow,
+): Promise<string> {
+  try {
+    const submission = await db
+      .prepare(`SELECT data FROM form_submissions WHERE id = ?`)
+      .bind(application.form_submission_id)
+      .first<{ data: string | null }>();
+    const answers: unknown = submission?.data ? JSON.parse(submission.data) : {};
+    const fields: unknown = input.form.fields ? JSON.parse(input.form.fields) : [];
+    const { buildJukuReceiptText } = await import('./juku-receipt.js');
+    return buildJukuReceiptText(
+      fields,
+      answers && typeof answers === 'object' && !Array.isArray(answers)
+        ? (answers as Record<string, unknown>)
+        : {},
+    );
+  } catch {
+    return '';
+  }
+}
+
 /**
  * 受付確認送信。confirmation_status の楽観 UPDATE で 'sending' を確保できた
  * ときだけ push する (並行再開・retry は 0 行更新でスキップ)。push 後に中断
@@ -384,7 +409,20 @@ async function sendConfirmation(
     );
     const { appendFriendToTrackedLinks } = await import('./auto-track.js');
     const decorated = await appendFriendToTrackedLinks(db, expanded, input.apiOrigin, friend.id);
-    const message = buildMessage(messageType, decorated);
+
+    // 応募控え (希望クラスの写し + フォーム定義から拾う今後の予定)。応募者は
+    // 送信後に自分の希望クラスや連絡時期を見返せないため追記する。
+    // 変数展開・リンク加工の「後」にリテラルとして足す — 回答由来のテキストを
+    // テンプレートエンジンに通さない (juku 登録前の無検証 submit で保存された
+    // データが orphan retry で流入し得るため)。flex は構造化 JSON なので
+    // text のときだけ。控えが作れなくても受付確認そのものは止めない
+    let finalContent = decorated;
+    if (messageType === 'text') {
+      const receipt = await buildReceiptSafely(db, input, application);
+      const { appendReceiptWithinLimit } = await import('./juku-receipt.js');
+      finalContent = appendReceiptWithinLimit(decorated, receipt);
+    }
+    const message = buildMessage(messageType, finalContent);
 
     const lineClient = new LineClient(accessToken);
     await lineClient.pushMessage(friend.line_user_id, [message]);
