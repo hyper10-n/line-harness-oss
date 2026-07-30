@@ -19,6 +19,16 @@ interface Store {
   enrollments: Array<{ friendId: string; scenarioId: string }>;
   /** friend_tags にタグ行があるか */
   tagAttached: boolean;
+  /** ensureTagByName で解決した機械導出タグ名 */
+  ensuredTags: string[];
+  milestones: Array<{
+    lineAccountId: string;
+    cohort: string;
+    stage: string;
+    subjectKey: string;
+    reachedAt: string;
+    mode: string;
+  }>;
   /** 重複マーク適用の直前に割り込む (並行再構成の再現) */
   onBeforeApplyMarks: (() => void) | null;
 }
@@ -30,6 +40,8 @@ const store: Store = {
   scenarios: [],
   enrollments: [],
   tagAttached: false,
+  ensuredTags: [],
+  milestones: [],
   onBeforeApplyMarks: null,
 };
 
@@ -41,6 +53,14 @@ function nextRev(): string {
 
 /** submission ごとの作成時刻。応募の新旧はこの値で決まる */
 const submissionTimes = new Map<string, string>();
+
+/** フォーム設定タグと機械導出タグを取り違えないための呼び出し数 */
+function attachTagCalls(tagId: string): number {
+  return attachTagMock.mock.calls.filter((call) => (call[2] as string) === tagId).length;
+}
+
+/** 応募 intake が付ける機械導出タグ (ensureTagByName のモック値) */
+const FUNNEL_APPLIED_TAG = 'tag:塾202610_応募';
 
 function makeApplication(overrides: Partial<AppRow> = {}): AppRow {
   return {
@@ -71,9 +91,13 @@ function makeApplication(overrides: Partial<AppRow> = {}): AppRow {
   };
 }
 
-const attachTagMock = vi.fn(async () => ({ added: true }));
+// 引数を受ける形にしておく: フォーム設定タグと機械導出タグ (2 本立て) で
+// 挙動を撃ち分けるテストが tagId を見る必要がある
+const attachTagMock = vi.fn(
+  async (..._args: unknown[]): Promise<{ added: boolean }> => ({ added: true }),
+);
 vi.mock('./friend-tag-attach.js', () => ({
-  attachTagAndFireSideEffects: (...args: unknown[]) => attachTagMock(...(args as [])),
+  attachTagAndFireSideEffects: (...args: unknown[]) => attachTagMock(...args),
 }));
 
 const fireEventMock = vi.fn(async () => undefined);
@@ -213,6 +237,23 @@ vi.mock('@line-crm/db', () => ({
     store.enrollments.push({ friendId, scenarioId });
     return null;
   },
+  // 集客ファネルの機械導出タグ / 日次 milestone (juku-funnel-tags.js 経由で使われる)
+  ensureTagByName: async (_db: unknown, name: string) => {
+    store.ensuredTags.push(name);
+    return `tag:${name}`;
+  },
+  observeJukuMilestones: async (
+    _db: unknown,
+    lineAccountId: string,
+    entries: Array<{ cohort: string; stage: string; subjectKey: string; reachedAt: string }>,
+    mode = 'earlier-only',
+  ) => {
+    for (const entry of entries) store.milestones.push({ ...entry, lineAccountId, mode });
+    return { statements: entries.length };
+  },
+  rederiveJukuMilestones: async () => ({ deleted: 0, written: 0, statements: 0 }),
+  toJstString: (date: Date) =>
+    new Date(date.getTime() + 9 * 60 * 60_000).toISOString().replace('Z', '+09:00'),
 }));
 
 const { runJukuIntake } = await import('./juku-intake.js');
@@ -239,6 +280,11 @@ function makeDb(
                   (e) => e.friendId === values[0] && e.scenarioId === values[1],
                 ) ?? null
               );
+            }
+            if (sql.includes('FROM form_submissions')) {
+              const created =
+                submissionTimes.get(values[0] as string) ?? '2026-07-29T00:00:00.000+09:00';
+              return { created_at: created };
             }
             if (sql.includes('FROM friends')) return friend;
             return null;
@@ -337,6 +383,8 @@ beforeEach(() => {
   store.scenarios = [];
   store.enrollments = [];
   store.tagAttached = false;
+  store.ensuredTags = [];
+  store.milestones = [];
   store.onBeforeApplyMarks = null;
   revCounter = 0;
   submissionTimes.clear();
@@ -411,8 +459,9 @@ describe('runJukuIntake — 正常系', () => {
     const second = await intake(makeDb(FRIEND));
 
     expect(second.application.friend_id).toBe('friend-1');
-    // 補完後はタグ・受付確認まで通常どおり進む
-    expect(attachTagMock).toHaveBeenCalledTimes(1);
+    // 補完後はタグ・受付確認まで通常どおり進む。フォーム設定タグは 1 回だけ
+    // (もう 1 回は機械導出タグ `塾<期>_応募` — 2 本立て)
+    expect(attachTagCalls('tag-juku')).toBe(1);
     expect(pushMessageMock).toHaveBeenCalledTimes(1);
     expect(second.application.confirmation_status).toBe('sent');
     expect(store.applications).toHaveLength(1);
@@ -688,8 +737,10 @@ describe('runJukuIntake — 部分失敗と再実行', () => {
   });
 
   test('タグ保存後に落ちても同じ実行で発火し、retry では再発火しないべき', async () => {
-    // helper がタグ行を入れた後に落ちた状態 (tag_change は未発火)
-    attachTagMock.mockImplementation(async () => {
+    // helper がタグ行を入れた後に落ちた状態 (tag_change は未発火)。
+    // 落とすのはフォーム設定タグの経路だけ — 機械導出タグは別項目なので巻き込まない
+    attachTagMock.mockImplementation(async (...args: unknown[]) => {
+      if ((args[2] as string) !== 'tag-juku') return { added: true };
       store.tagAttached = true;
       throw new Error('failed after tag insert');
     });
@@ -864,5 +915,83 @@ describe('runJukuIntake — 部分失敗と再実行', () => {
 
     expect(application.form_submission_id).toBe('sub-orphan');
     expect(store.applications).toHaveLength(1);
+  });
+});
+
+// 集客ファネルの機械導出タグ / 日次 milestone (ファネル実装要件定義書 §5.3 / §6)
+describe('runJukuIntake — ファネルのタグと milestone', () => {
+  test('有効応募には `塾<期>_応募` と applied milestone が付くべき', async () => {
+    const { failures } = await intake(makeDb(FRIEND));
+
+    expect(failures).toEqual([]);
+    expect(store.ensuredTags).toContain('塾202610_応募');
+    expect(attachTagCalls(FUNNEL_APPLIED_TAG)).toBe(1);
+    expect(store.milestones).toEqual([
+      {
+        lineAccountId: 'acc-1',
+        cohort: '202610',
+        stage: 'applied',
+        subjectKey: 'friend-1',
+        // 提出日時に遡って記録する
+        reachedAt: '2026-07-29T00:00:00.000+09:00',
+        mode: 'earlier-only',
+      },
+    ]);
+  });
+
+  test('重複判定が失敗したら failures に記録して retry で解消させるべき', async () => {
+    store.applications.push(
+      makeApplication({
+        id: 'app-old',
+        form_submission_id: 'sub-old',
+        status: 'screening',
+        submission_created_at: '2026-07-01T00:00:00.000+09:00',
+      }),
+    );
+    submissionTimes.set('sub-new', '2026-07-10T00:00:00.000+09:00');
+    // 割り込みが続いて再構成が確定しない状態
+    store.onBeforeApplyMarks = () => {
+      store.applications.find((a) => a.id === 'app-old')!.rev = nextRev();
+    };
+
+    const { failures } = await intake(makeDb(FRIEND), { formSubmissionId: 'sub-new' });
+
+    expect(failures.map((f) => f.step)).toEqual(
+      expect.arrayContaining(['duplicate', 'funnel_tag', 'milestone']),
+    );
+    // 判定前の応募にタグ・初到達日を付けない
+    expect(attachTagCalls(FUNNEL_APPLIED_TAG)).toBe(0);
+    expect(store.milestones).toEqual([]);
+  });
+
+  test('正常な重複応募は failures に記録せず対象外として扱うべき', async () => {
+    store.applications.push(
+      makeApplication({
+        id: 'app-old',
+        form_submission_id: 'sub-old',
+        status: 'confirmed',
+        submission_created_at: '2026-07-01T00:00:00.000+09:00',
+      }),
+    );
+    submissionTimes.set('sub-new', '2026-07-10T00:00:00.000+09:00');
+
+    const { application, failures } = await intake(makeDb(FRIEND), {
+      formSubmissionId: 'sub-new',
+    });
+
+    expect(application.duplicate_kind).toBe('new');
+    // 記録すると正常な重複応募が解消不能な整合エラーとして恒久的に残る
+    expect(failures).toEqual([]);
+    expect(application.integrity_error).toBeNull();
+    expect(attachTagCalls(FUNNEL_APPLIED_TAG)).toBe(0);
+    expect(store.milestones).toEqual([]);
+  });
+
+  test('未紐づけ応募では付与も記録もしないべき', async () => {
+    const { failures } = await intake(makeDb(null), { friendId: null, lineUserId: null });
+
+    expect(failures.map((f) => f.step)).not.toContain('funnel_tag');
+    expect(attachTagCalls(FUNNEL_APPLIED_TAG)).toBe(0);
+    expect(store.milestones).toEqual([]);
   });
 });

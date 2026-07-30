@@ -24,6 +24,11 @@ import { runExpirer } from './services/booking-expirer.js';
 import { processDueEventReminders } from './services/event-booking-reminders.js';
 import { runEventBookingExpirer } from './services/event-booking-expirer.js';
 import { syncJukuDiagnosis } from './services/juku-diagnosis-sync.js';
+import {
+  createJukuFunnelBudget,
+  runJukuFunnelTagSelfHeal,
+} from './services/juku-funnel-tags.js';
+import { syncJukuSeminarRegistrations } from './services/juku-seminar-sync.js';
 import { sendEventBookingNotification } from './services/event-booking-notifier.js';
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
@@ -109,6 +114,11 @@ export type Env = {
     ADMIN_ORIGIN?: string;          // Comma-separated admin web origin allowlist for credentialed CORS
     ADMIN_COOKIE_SAMESITE?: string; // Optional override: 'Strict' | 'Lax' | 'None'
     ADMIN_ALLOW_CROSS_SITE?: string; // 'true' opts into SameSite=None cross-site cookies
+    // 集客ファネル — maginavi 説明会申込の export API (ファネル実装要件定義書 §4)。
+    // **未設定なら同期は完全 no-op** (maginavi 未公開の間も CRM は正常稼働する)。
+    // worker 本体の secrets は CI 同期の仕組みが無いので手動 `wrangler secret put`。
+    MAGINAVI_EXPORT_URL?: string;
+    MAGINAVI_EXPORT_TOKEN?: string;
     X_HARNESS_URL?: string;  // Optional: X Harness API URL for account linking
     IG_HARNESS_URL?: string;  // Optional: IG Harness API URL for cross-platform linking
     IG_HARNESS_LINK_SECRET?: string;  // Shared secret for IG Harness link-line webhook
@@ -959,6 +969,56 @@ async function scheduled(
       );
     } catch (e) {
       console.error('event-booking-expirer error:', e);
+    }
+  }
+
+  // 集客ファネル — 説明会同期 → 機械導出タグの自己修復 + pending 回収
+  // (ファネル実装要件定義書 §4 末尾 / §5.4 / 判断 #8・#15)。
+  //
+  // **文数予算は 1 カウンタを 2 者で共有する**: 同一 scheduled invocation には
+  // 既存 cron 群 (配信・booking expirer・診断 sync・draft purge) が同居するので、
+  // 別々に予算を持つと合算で 1000 subrequest を超える。同期 → 自己修復の順に消費し、
+  // 予算は invocation ごとに作る (warm isolate 間で残余を持ち越さない)。
+  //
+  // 自己修復は同期とは**独立に毎回**呼ぶ: 同期の env / config が未設定でも
+  // 応募・診断由来のタグ修復と副作用の完了保証は CRM 内で完結して動く。
+  if (event.cron === '0 */6 * * *') {
+    const funnelBudget = createJukuFunnelBudget();
+
+    try {
+      const result = await syncJukuSeminarRegistrations(env.DB, env, { budget: funnelBudget });
+      if (!result.skipped) {
+        console.log(
+          `[juku-seminar-sync] pages=${result.pages} fetched=${result.counts.fetched} ` +
+            `created=${result.counts.created} updated=${result.counts.updated} ` +
+            `unassigned=${result.counts.unassigned} integrity=${result.counts.integrity} ` +
+            `completed=${result.completed} partial=${result.partial} ` +
+            `deferred=${result.deferred} statements=${result.statements}`,
+        );
+      }
+    } catch (e) {
+      console.error('juku-seminar-sync error:', e);
+    }
+
+    try {
+      const result = await runJukuFunnelTagSelfHeal(env.DB, {
+        budget: funnelBudget,
+        push: {
+          defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
+          workerUrl: env.WORKER_URL,
+        },
+      });
+      if (result.statements > 0) {
+        console.log(
+          `[juku-funnel-self-heal] attached=${result.attached} deferred=${result.deferred} ` +
+            `deferred_scans=${result.deferredScans} ` +
+            `pending_completed=${result.pendingCompleted} pending_refired=${result.pendingRefired} ` +
+            `pending_discarded=${result.pendingDiscarded} reconciled=${result.reconciled} ` +
+            `milestones_rederived=${result.milestonesRederived} statements=${result.statements}`,
+        );
+      }
+    } catch (e) {
+      console.error('juku-funnel-self-heal error:', e);
     }
   }
 

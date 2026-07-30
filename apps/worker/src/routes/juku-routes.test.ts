@@ -27,9 +27,18 @@ const state = {
   formActive: true,
   application: null as Record<string, unknown> | null,
   transitionApplied: true,
+  tagPendingClaimed: true,
   lastTransition: null as Record<string, unknown> | null,
   friends: [{ id: 'friend-1', line_user_id: 'U1', line_account_id: 'acc-1', display_name: '高木' }],
   upsertError: null as Error | null,
+  // ── 説明会 integrity / 同期設定 (C3) ──
+  formSettingsList: [] as Array<Record<string, unknown>>,
+  seminarRows: [] as Array<Record<string, unknown>>,
+  /** juku_seminar_sync_config を持つ OA (1 取り込み元 = 1 OA の原子性) */
+  seminarConfigOwner: null as string | null,
+  seminarConfigValue: null as string | null,
+  rederived: [] as Array<{ accountId: string; targets: unknown[] }>,
+  rederiveError: null as Error | null,
 };
 
 const FIELDS = JSON.stringify([
@@ -89,6 +98,16 @@ vi.mock('../services/liff-auth.js', () => ({
   verifyCallerLineUserId: async () => state.verifiedUserId,
 }));
 
+// 名前導出は本物を使い、付与だけ差し替える (タグ名の契約もあわせて検証するため)
+const attachFunnelTagMock = vi.fn(async (..._args: unknown[]) => ({ added: true }));
+vi.mock('../services/juku-funnel-tags.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/juku-funnel-tags.js')>();
+  return {
+    ...actual,
+    attachFunnelTag: (...args: unknown[]) => attachFunnelTagMock(...args),
+  };
+});
+
 vi.mock('@line-crm/db', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@line-crm/db')>();
   return {
@@ -102,6 +121,38 @@ vi.mock('@line-crm/db', async (importOriginal) => {
       id === 'acc-1' ? { id: 'acc-1', channel_access_token: 'token' } : null,
     ),
     getJukuFormSettings: vi.fn(async () => state.settings),
+    getJukuFormSettingsList: vi.fn(async () => state.formSettingsList),
+    getJukuSeminarRegistrationById: vi.fn(
+      async (_db: unknown, id: string) => state.seminarRows.find((row) => row.id === id) ?? null,
+    ),
+    clearJukuSeminarIntegrityError: vi.fn(
+      async (_db: unknown, id: string, expectedError: string) => {
+        const row = state.seminarRows.find((r) => r.id === id);
+        // 表示後に同期が追記していたら 0 行 (未確認イベントを消さない CAS)
+        if (!row || row.integrity_error !== expectedError) return { applied: false };
+        row.integrity_error = null;
+        return { applied: true };
+      },
+    ),
+    rederiveJukuMilestones: vi.fn(
+      async (_db: unknown, accountId: string, targets: unknown[]) => {
+        if (state.rederiveError) throw state.rederiveError;
+        state.rederived.push({ accountId, targets });
+        return { deleted: 0, written: 0, unresolved: 0, statements: targets.length };
+      },
+    ),
+    // 条件付き単文の SQL 意味論は packages/db 側 (実 SQLite) が検証する。
+    // ここでは「0 行 = 409」の分岐だけを再現する
+    saveJukuSeminarSyncConfig: vi.fn(
+      async (_db: unknown, input: { lineAccountId: string; value: string }) => {
+        if (state.seminarConfigOwner !== null && state.seminarConfigOwner !== input.lineAccountId) {
+          return { applied: false };
+        }
+        state.seminarConfigOwner = input.lineAccountId;
+        state.seminarConfigValue = input.value;
+        return { applied: true };
+      },
+    ),
     // 配席の値域検証がクラスマスタを引く
     listJukuClasses: vi.fn(async () => [
       { cohort: '202610', code: 'A1', weekday_time: '月曜12:00', schedule: '10/5', capacity: 4 },
@@ -193,8 +244,13 @@ vi.mock('@line-crm/db', async (importOriginal) => {
             : state.application.class_code,
         };
       }
-      return { applied: state.transitionApplied };
+      // pending INSERT の meta.changes 由来。呼び出し側が existedBefore に反転する
+      return {
+        applied: state.transitionApplied,
+        tagPendingClaimed: state.transitionApplied && state.tagPendingClaimed,
+      };
     }),
+    ensureTagByName: vi.fn(async (_db: unknown, name: string) => `tag:${name}`),
     getJukuFormDraft: vi.fn(async (_db: unknown, formId: string, lineUserId: string) =>
       state.drafts.find((d) => d.form_id === formId && d.line_user_id === lineUserId) ?? null,
     ),
@@ -276,7 +332,10 @@ beforeEach(() => {
   state.upsertError = null;
   state.application = null;
   state.transitionApplied = true;
+  state.tagPendingClaimed = true;
   state.lastTransition = null;
+  attachFunnelTagMock.mockClear();
+  attachFunnelTagMock.mockImplementation(async () => ({ added: true }));
   runJukuIntakeMock.mockClear();
   vi.mocked(db.createFormSubmission).mockClear();
 });
@@ -896,5 +955,392 @@ describe('POST /api/juku/applications/:id/transition', () => {
         'rejection_reason_required',
       );
     });
+  });
+
+  // 集客ファネルのタグ付与フック (ファネル実装要件定義書 §5.3)
+  describe('機械導出タグの付与', () => {
+    test('遷移バッチに pending を同梱し、成功後に付与を完遂すべき', async () => {
+      state.application = makeApplication({ status: 'screening' });
+
+      const res = await transition({ action: 'waitlist', expectedRev: 'rev-1' });
+
+      expect(res.status).toBe(200);
+      expect(state.lastTransition?.tagEffect).toEqual({
+        friendId: 'friend-1',
+        tagId: 'tag:塾202610_補欠',
+      });
+      expect(attachFunnelTagMock).toHaveBeenCalledWith(
+        expect.anything(),
+        'friend-1',
+        'tag:塾202610_補欠',
+        // バッチが pending を作った = 自分の意図なので existedBefore=false
+        expect.objectContaining({ claimed: { existedBefore: false } }),
+      );
+    });
+
+    test('以前からの pending が残っていた場合は existedBefore=true で渡すべき', async () => {
+      state.application = makeApplication({ status: 'screening' });
+      state.tagPendingClaimed = false;
+
+      await transition({ action: 'waitlist', expectedRev: 'rev-1' });
+
+      expect(attachFunnelTagMock).toHaveBeenCalledWith(
+        expect.anything(),
+        'friend-1',
+        'tag:塾202610_補欠',
+        expect.objectContaining({ claimed: { existedBefore: true } }),
+      );
+    });
+
+    test('friend 未紐づけの応募では pending を積まないべき', async () => {
+      state.application = makeApplication({ status: 'screening', friend_id: null });
+
+      const res = await transition({ action: 'waitlist', expectedRev: 'rev-1' });
+
+      // 経験の記録は同バッチの activity_log が担い、紐づけ時に遡及付与される
+      expect(res.status).toBe(200);
+      expect(state.lastTransition?.tagEffect).toBeNull();
+      expect(attachFunnelTagMock).not.toHaveBeenCalled();
+    });
+
+    test('段タグを持たない遷移では pending を積まないべき', async () => {
+      state.application = makeApplication({ status: 'applied' });
+
+      await transition({ action: 'screen', expectedRev: 'rev-1' });
+
+      expect(state.lastTransition?.tagEffect).toBeNull();
+      expect(attachFunnelTagMock).not.toHaveBeenCalled();
+    });
+
+    test('楽観競合ではタグを付けないべき', async () => {
+      state.application = makeApplication({ status: 'screening' });
+      state.transitionApplied = false;
+
+      const res = await transition({ action: 'waitlist', expectedRev: 'stale' });
+
+      expect(res.status).toBe(409);
+      expect(attachFunnelTagMock).not.toHaveBeenCalled();
+    });
+
+    test('タグ付与の失敗は 500 にせず warnings で返すべき', async () => {
+      state.application = makeApplication({ status: 'screening' });
+      attachFunnelTagMock.mockImplementation(async () => {
+        throw new Error('tag attach failed');
+      });
+
+      const res = await transition({ action: 'waitlist', expectedRev: 'rev-1' });
+
+      // 遷移本体はコミット済み。再試行は競合を招くだけで、完遂は自己修復が保証する
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { success: boolean; warnings: string[] };
+      expect(body.success).toBe(true);
+      expect(body.warnings).toHaveLength(1);
+    });
+  });
+});
+
+// ─── C3: 説明会 integrity と同期設定 ─────────────────────────────────────────
+
+/**
+ * 生 SQL で integrity 一覧を引く経路用の DB。
+ * 既存テストの env.DB は `{}` なので、この経路だけ差し替える。
+ */
+function seminarDb(): D1Database {
+  const bound = (sql: string, params: unknown[]) => ({
+    async first() {
+      return null;
+    },
+    async all<T>() {
+      if (sql.includes('FROM juku_seminar_registrations')) {
+        return { results: state.seminarRows.filter((row) => row.integrity_error !== null) as T[] };
+      }
+      return { results: [] as T[] };
+    },
+    async run() {
+      return { meta: { changes: 1 } };
+    },
+  });
+
+  return {
+    prepare(sql: string) {
+      // bind なしの prepare().all() も D1 では成立するので両方受ける
+      return { ...bound(sql, []), bind: (...params: unknown[]) => bound(sql, params) };
+    },
+  } as unknown as D1Database;
+}
+
+const seminarEnv = { ...env, DB: seminarDb() } as Env['Bindings'];
+
+const ID_CHANGED_ERROR = JSON.stringify([
+  {
+    type: 'line_user_id_changed',
+    detail: { previousLineUserId: 'U1', lineUserId: 'U2', cohort: '202610', previousCohort: '202610' },
+    detectedAt: '2026-08-10T09:00:00.000+09:00',
+  },
+]);
+
+const REGRESSION_ERROR = JSON.stringify([
+  {
+    type: 'attended_regression',
+    detail: { previousAttendedAt: '2026-09-01T10:30:00.000+09:00', lineUserId: 'U2', cohort: '202610' },
+    detectedAt: '2026-08-10T09:00:00.000+09:00',
+  },
+]);
+
+function seminarRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'reg-1',
+    line_account_id: 'acc-1',
+    external_id: 'ext-1',
+    line_user_id: 'U2',
+    friend_id: null,
+    cohort: '202610',
+    session_id: 'sess-1',
+    session_date: '2026-09-01',
+    integrity_error: ID_CHANGED_ERROR,
+    synced_at: '2026-08-10T09:00:00.000+09:00',
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  state.formSettingsList = [];
+  state.seminarRows = [];
+  state.seminarConfigOwner = null;
+  state.seminarConfigValue = null;
+  state.rederived = [];
+  state.rederiveError = null;
+});
+
+describe('GET /api/juku/integrity — 説明会セクション (§10)', () => {
+  test('応募側の期が無くても説明会 integrity を返すべき', async () => {
+    // 説明会の同期設定しか無い期でも整合エラーが見えること
+    state.formSettingsList = [];
+    state.seminarRows = [seminarRow()];
+
+    const res = await app().request('/api/juku/integrity', {}, seminarEnv);
+    const body = (await res.json()) as {
+      data: { cohort: string; seminar: Array<Record<string, unknown>> };
+    };
+
+    expect(res.status).toBe(200);
+    expect(body.data.cohort).toBe('');
+    expect(body.data.seminar).toHaveLength(1);
+  });
+
+  test('rawError は保存済みの生文字列をそのまま返すべき', async () => {
+    state.seminarRows = [seminarRow()];
+
+    const res = await app().request('/api/juku/integrity', {}, seminarEnv);
+    const body = (await res.json()) as {
+      data: { seminar: Array<{ rawError: string; events: Array<{ type: string }>; externalId: string }> };
+    };
+
+    // 解析済み events から組み直すと、キー順・空白の差で解消 API の CAS が必ず 409 になる
+    expect(body.data.seminar[0].rawError).toBe(ID_CHANGED_ERROR);
+    expect(body.data.seminar[0].events).toEqual([
+      expect.objectContaining({ type: 'line_user_id_changed' }),
+    ]);
+    expect(body.data.seminar[0].externalId).toBe('ext-1');
+  });
+});
+
+describe('POST /api/juku/integrity/seminar/:id/resolve (§10)', () => {
+  function resolve(
+    body: Record<string, unknown>,
+    role: 'owner' | 'admin' | 'staff' = 'owner',
+    id = 'reg-1',
+  ) {
+    return app(role).request(
+      `/api/juku/integrity/seminar/${id}/resolve`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      seminarEnv,
+    );
+  }
+
+  test('staff ロールでは 403 になるべき', async () => {
+    state.seminarRows = [seminarRow()];
+    expect((await resolve({ expectedError: ID_CHANGED_ERROR }, 'staff')).status).toBe(403);
+  });
+
+  test('存在しない行は 404 になるべき', async () => {
+    expect((await resolve({ expectedError: ID_CHANGED_ERROR })).status).toBe(404);
+  });
+
+  test('帰属訂正イベントでは旧値込みの target で再導出してから消すべき', async () => {
+    state.seminarRows = [seminarRow()];
+
+    const res = await resolve({ expectedError: ID_CHANGED_ERROR });
+
+    expect(res.status).toBe(200);
+    // 現在行の subject だけだと旧 line_user_id 側の移送元が永久に残る
+    expect(state.rederived[0].targets).toEqual(
+      expect.arrayContaining([
+        { cohort: '202610', stage: 'seminar_registered', subjectKey: 'U1' },
+        { cohort: '202610', stage: 'seminar_attended', subjectKey: 'U2' },
+      ]),
+    );
+    expect(state.seminarRows[0].integrity_error).toBeNull();
+  });
+
+  test('attended_regression だけの行では再導出しないべき', async () => {
+    state.seminarRows = [seminarRow({ integrity_error: REGRESSION_ERROR })];
+
+    const res = await resolve({ expectedError: REGRESSION_ERROR });
+
+    expect(res.status).toBe(200);
+    // 状態変化に再導出をかけると、維持すべき参加 milestone を解消操作が消してしまう
+    expect(state.rederived).toHaveLength(0);
+    expect(state.seminarRows[0].integrity_error).toBeNull();
+  });
+
+  test('表示後に追記されていたら 409 で最新を返すべき', async () => {
+    state.seminarRows = [seminarRow({ integrity_error: REGRESSION_ERROR })];
+
+    const res = await resolve({ expectedError: ID_CHANGED_ERROR });
+
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { data: { rawError: string } };
+    expect(body.data.rawError).toBe(REGRESSION_ERROR);
+    expect(state.seminarRows[0].integrity_error).toBe(REGRESSION_ERROR);
+  });
+
+  test('再導出に失敗したらマークを残したまま失敗すべき', async () => {
+    state.seminarRows = [seminarRow()];
+    state.rederiveError = new Error('rederive failed');
+
+    const res = await resolve({ expectedError: ID_CHANGED_ERROR });
+
+    // 消してから直せなくなると、移送元を直す契機が永久に失われる
+    expect(res.status).toBe(500);
+    expect(state.seminarRows[0].integrity_error).toBe(ID_CHANGED_ERROR);
+  });
+
+  test('expectedError が無ければ 400 になるべき', async () => {
+    state.seminarRows = [seminarRow()];
+    expect((await resolve({})).status).toBe(400);
+  });
+});
+
+describe('PUT /api/juku/seminar-sync-config (§2.3)', () => {
+  const WINDOW = {
+    cohort: '202610',
+    from: '2026-08-01T00:00:00.000+09:00',
+    to: '2026-12-01T00:00:00.000+09:00',
+  };
+
+  function putConfig(body: Record<string, unknown>, role: 'owner' | 'admin' | 'staff' = 'owner') {
+    return app(role).request(
+      '/api/juku/seminar-sync-config',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      seminarEnv,
+    );
+  }
+
+  test('staff ロールでは 403 になるべき', async () => {
+    expect((await putConfig({ lineAccountId: 'acc-1', cohorts: [WINDOW] }, 'staff')).status).toBe(
+      403,
+    );
+  });
+
+  test('期設定を保存でき、値は +09:00 表記に正規化されるべき', async () => {
+    const res = await putConfig({
+      lineAccountId: 'acc-1',
+      cohorts: [{ ...WINDOW, from: '2026-07-31T15:00:00.000Z' }],
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: { cohorts: Array<{ from: string }> } };
+    expect(body.data.cohorts[0].from).toBe('2026-08-01T00:00:00.000+09:00');
+    expect(JSON.parse(state.seminarConfigValue!)).toEqual({
+      cohorts: [{ cohort: '202610', from: '2026-08-01T00:00:00.000+09:00', to: WINDOW.to }],
+    });
+  });
+
+  test('cohorts: [] を許容すべき (実質の無効化)', async () => {
+    const res = await putConfig({ lineAccountId: 'acc-1', cohorts: [] });
+
+    expect(res.status).toBe(200);
+    expect(JSON.parse(state.seminarConfigValue!)).toEqual({ cohorts: [] });
+  });
+
+  test('オフセット無しの日時は 400 になるべき', async () => {
+    const res = await putConfig({
+      lineAccountId: 'acc-1',
+      cohorts: [{ ...WINDOW, from: '2026-08-01T00:00:00' }],
+    });
+
+    expect(res.status).toBe(400);
+    expect(state.seminarConfigOwner).toBeNull();
+  });
+
+  test('from >= to は 400 になるべき', async () => {
+    const res = await putConfig({
+      lineAccountId: 'acc-1',
+      cohorts: [{ cohort: '202610', from: WINDOW.to, to: WINDOW.from }],
+    });
+    expect(res.status).toBe(400);
+  });
+
+  test('期のコード重複は 400 になるべき', async () => {
+    const res = await putConfig({
+      lineAccountId: 'acc-1',
+      cohorts: [
+        WINDOW,
+        { cohort: '202610', from: '2027-01-01T00:00:00.000+09:00', to: '2027-06-01T00:00:00.000+09:00' },
+      ],
+    });
+    expect(res.status).toBe(400);
+  });
+
+  test('期間の重複は 400 になるべき (帰属が一意に決まらない)', async () => {
+    const res = await putConfig({
+      lineAccountId: 'acc-1',
+      cohorts: [
+        WINDOW,
+        { cohort: '202704', from: '2026-11-30T00:00:00.000+09:00', to: '2027-06-01T00:00:00.000+09:00' },
+      ],
+    });
+    expect(res.status).toBe(400);
+  });
+
+  test('半開区間なので隣接する期は重複ではないべき', async () => {
+    const res = await putConfig({
+      lineAccountId: 'acc-1',
+      cohorts: [WINDOW, { cohort: '202704', from: WINDOW.to, to: '2027-06-01T00:00:00.000+09:00' }],
+    });
+    expect(res.status).toBe(200);
+  });
+
+  test('存在しない OA は 404 になるべき', async () => {
+    const res = await putConfig({ lineAccountId: 'acc-x', cohorts: [WINDOW] });
+    expect(res.status).toBe(404);
+  });
+
+  test('保存が 0 行なら 409 にマップすべき (別 OA が設定を持っている)', async () => {
+    state.seminarConfigOwner = 'acc-2';
+
+    const res = await putConfig({ lineAccountId: 'acc-1', cohorts: [WINDOW] });
+
+    // ここで見るのは「0 行 → 409」の写しだけ。原子性そのもの (条件付き単文が
+    // 並行 PUT を 1 本に収束させること) は packages/db の実 SQLite テストが担保する
+    expect(res.status).toBe(409);
+    expect(state.seminarConfigOwner).toBe('acc-2');
+  });
+
+  test('同一 OA の更新はガードに掛からず通るべき', async () => {
+    state.seminarConfigOwner = 'acc-1';
+
+    const res = await putConfig({ lineAccountId: 'acc-1', cohorts: [WINDOW] });
+
+    expect(res.status).toBe(200);
   });
 });

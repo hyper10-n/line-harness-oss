@@ -30,6 +30,7 @@ const menuSections = [
     label: '志望校選び塾',
     emphasis: true,
     items: [
+      { href: '/juku/dashboard', label: '集客ダッシュボード', icon: 'M3 3v18h18M7 15l4-6 4 3 4-7' },
       { href: '/juku', label: '選考ボード', icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4' },
       { href: '/juku/seats', label: '配席', icon: 'M4 6h16M4 6v12a1 1 0 001 1h14a1 1 0 001-1V6M8 10h.01M12 10h.01M16 10h.01M8 14h.01M12 14h.01M16 14h.01' },
       { href: '/juku/notifications', label: '通知', icon: 'M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9' },
@@ -304,6 +305,8 @@ export default function Sidebar() {
                 // 非表示にする (紐づけの誤操作は通知の誤配に直結する)
                 if (item.href === '/juku/notifications' && staffRole === 'staff') return false
                 if (item.href === '/juku/links' && staffRole === 'staff') return false
+                // 集客ダッシュボードも owner / admin 限定 (認可の正はサーバー 403)
+                if (item.href === '/juku/dashboard' && staffRole === 'staff') return false
                 return true
               }).map((item) => {
                 const active = item.href === activeHref

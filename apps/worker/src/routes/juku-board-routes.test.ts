@@ -90,7 +90,11 @@ const state = {
   patchApplied: true,
   lastPatch: null as Record<string, unknown> | null,
   transitionApplied: true,
+  /** 一括遷移の何件目 (0 起点) で楽観競合にするか */
+  transitionFailAt: null as number | null,
   transitionCalls: [] as Record<string, unknown>[],
+  observed: [] as Array<{ lineAccountId: string; entries: unknown[]; mode: string }>,
+  rederived: [] as Array<{ lineAccountId: string; targets: unknown[] }>,
   maxWaitlistRank: 3,
   orphans: [] as Array<Record<string, unknown>>,
   unmatchedGroups: [] as Array<{ line_user_id: string | null; total: number }>,
@@ -121,11 +125,36 @@ vi.mock('../services/juku-intake.js', () => ({
   runJukuIntake: (...args: unknown[]) => runJukuIntakeMock(...(args as [never, never])),
 }));
 
+// 集客ファネル: 名前導出は本物のまま、付与と milestone だけ差し替える
+const attachFunnelTagMock = vi.fn(async (..._args: unknown[]) => ({ added: true }));
+const attachStageTagsMock = vi.fn(async (..._args: unknown[]) => ({ attached: 1 }));
+vi.mock('../services/juku-funnel-tags.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/juku-funnel-tags.js')>();
+  return {
+    ...actual,
+    attachFunnelTag: (...args: unknown[]) => attachFunnelTagMock(...args),
+    attachJukuApplicationStageTags: (...args: unknown[]) => attachStageTagsMock(...args),
+  };
+});
+
 vi.mock('@line-crm/db', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@line-crm/db')>();
   const find = (id: string) => state.rows.find((r) => r.id === id) ?? null;
   return {
     ...actual,
+    ensureTagByName: vi.fn(async (_db: unknown, name: string) => `tag:${name}`),
+    observeJukuMilestones: vi.fn(
+      async (_db: unknown, lineAccountId: string, entries: unknown[], mode = 'earlier-only') => {
+        state.observed.push({ lineAccountId, entries, mode });
+        return { statements: entries.length };
+      },
+    ),
+    rederiveJukuMilestones: vi.fn(
+      async (_db: unknown, lineAccountId: string, targets: unknown[]) => {
+        state.rederived.push({ lineAccountId, targets });
+        return { deleted: 0, written: targets.length, statements: targets.length * 2 };
+      },
+    ),
     getJukuFormSettingsList: vi.fn(async () => [
       { form_id: 'form-1', line_account_id: 'acc-1', cohort: '202610', round: 1, is_open: 1 },
     ]),
@@ -177,12 +206,23 @@ vi.mock('@line-crm/db', async (importOriginal) => {
       state.lastPatch = input;
       return { applied: state.patchApplied };
     }),
-    setJukuApplicationFriend: vi.fn(async () => ({ applied: true })),
+    setJukuApplicationFriend: vi.fn(
+      async (_db: unknown, input: { id: string; friendId: string | null }) => {
+        const target = state.rows.find((r) => r.id === input.id);
+        if (target) target.friend_id = input.friendId;
+        return { applied: true };
+      },
+    ),
     clearJukuDuplicate: vi.fn(async () => ({ applied: true })),
     resolveJukuConfirmationManually: vi.fn(async () => ({ applied: true })),
     applyJukuTransition: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
       state.transitionCalls.push(input);
-      return { applied: state.transitionApplied };
+      // 一括の途中で楽観競合が起きる状況の再現 (0 起点の適用順)
+      const applied =
+        state.transitionFailAt === null
+          ? state.transitionApplied
+          : state.transitionCalls.length - 1 !== state.transitionFailAt;
+      return { applied, tagPendingClaimed: applied };
     }),
     getFormSubmissionById: vi.fn(async () => state.submission),
     getJukuFormSettings: vi.fn(async () => ({
@@ -201,14 +241,19 @@ const { toJstString } = await import('@line-crm/db');
 
 // bind を挟まない prepare().all() も D1 の正規の使い方 (プレースホルダの無い
 // クエリ)。両方生やしておかないとモックの穴で本番と挙動が食い違う
-const statementStub = {
-  first: async () => state.friend,
-  all: async () => ({ results: [] }),
-  run: async () => ({ meta: { changes: 1 } }),
-};
-
 const dbStub = {
-  prepare: () => ({ ...statementStub, bind: () => statementStub }),
+  prepare: (sql: string) => {
+    const statementStub = {
+      // applied milestone は提出日時に遡って記録するので form_submissions も引く
+      first: async () =>
+        sql.includes('FROM form_submissions')
+          ? { created_at: state.submission.created_at }
+          : state.friend,
+      all: async () => ({ results: [] }),
+      run: async () => ({ meta: { changes: 1 } }),
+    };
+    return { ...statementStub, bind: () => statementStub };
+  },
 } as unknown as D1Database;
 
 const env = { DB: dbStub, API_KEY: 'env-key' } as Env['Bindings'];
@@ -245,7 +290,14 @@ beforeEach(() => {
   state.patchApplied = true;
   state.lastPatch = null;
   state.transitionApplied = true;
+  state.transitionFailAt = null;
   state.transitionCalls = [];
+  state.observed = [];
+  state.rederived = [];
+  attachFunnelTagMock.mockClear();
+  attachFunnelTagMock.mockImplementation(async () => ({ added: true }));
+  attachStageTagsMock.mockClear();
+  attachStageTagsMock.mockImplementation(async () => ({ attached: 1 }));
   state.maxWaitlistRank = 3;
   state.orphans = [];
   state.unmatchedGroups = [];
@@ -773,6 +825,25 @@ describe('POST /api/juku/applications/bulk-transition', () => {
     expect(body.data).toEqual({ applied: [], conflicted: 'a', remaining: ['b'] });
     expect(state.transitionCalls).toHaveLength(1);
   });
+
+  test('途中で競合したら適用済み分だけタグが付くべき', async () => {
+    state.rows = [row({ id: 'a', status: 'screening' }), row({ id: 'b', status: 'screening' })];
+    state.transitionFailAt = 1;
+
+    const res = await send('/api/juku/applications/bulk-transition', 'POST', {
+      action: 'reject',
+      rejectionReason: 'slot',
+      targets: [
+        { id: 'a', expectedRev: 'rev-a' },
+        { id: 'b', expectedRev: 'rev-b' },
+      ],
+    });
+
+    expect(res.status).toBe(409);
+    // 未適用分は状態も変わっていないのでタグも付かない (整合が取れている)
+    expect(attachFunnelTagMock).toHaveBeenCalledTimes(1);
+    expect(attachFunnelTagMock.mock.calls[0][2]).toBe('tag:塾202610_落選');
+  });
 });
 
 describe('紐づけ (§4.1 UC5)', () => {
@@ -810,6 +881,95 @@ describe('紐づけ (§4.1 UC5)', () => {
 
     expect(res.status).toBe(200);
     expect(reconcileDuplicatesMock).toHaveBeenCalledTimes(1);
+  });
+
+  // 集客ファネル: 遡及タグと applied milestone の追随 (ファネル実装要件定義書 §5.3 / §6)
+  test('紐づけ後に有効な応募なら到達済みの全段タグを遡及付与すべき', async () => {
+    state.rows = [row({ id: 'app-1', friend_id: null })];
+
+    await send('/api/juku/applications/app-1/link-friend', 'POST', {
+      friendId: 'friend-2',
+      expectedRev: 'rev-app-1',
+    });
+
+    // 到達段は activity log 履歴から導く (現在状態だけでは当選 → 辞退を復元できない)
+    expect(attachStageTagsMock).toHaveBeenCalledTimes(1);
+    const [, application] = attachStageTagsMock.mock.calls[0] as [
+      unknown,
+      { id: string; friend_id: string },
+    ];
+    expect(application).toMatchObject({ id: 'app-1', friend_id: 'friend-2' });
+    // 提出日に遡って applied を観測する
+    expect(state.observed).toEqual([
+      {
+        lineAccountId: 'acc-1',
+        mode: 'earlier-only',
+        entries: [
+          {
+            cohort: '202610',
+            stage: 'applied',
+            subjectKey: 'friend-2',
+            reachedAt: '2026-07-01T00:00:00.000+09:00',
+          },
+        ],
+      },
+    ]);
+  });
+
+  test('重複判定の再構成に失敗したら遡及付与しないべき', async () => {
+    state.rows = [row({ id: 'app-1', friend_id: null })];
+    reconcileDuplicatesMock.mockRejectedValueOnce(new Error('conflicted'));
+
+    const res = await send('/api/juku/applications/app-1/link-friend', 'POST', {
+      friendId: 'friend-2',
+      expectedRev: 'rev-app-1',
+    });
+
+    expect(res.status).toBe(200);
+    // 判定が確定していない応募へタグを付けない (自己修復が計算分類で拾う)
+    expect(attachStageTagsMock).not.toHaveBeenCalled();
+    expect(state.observed).toEqual([]);
+  });
+
+  test('重複扱いの応募には遡及付与しないべき', async () => {
+    state.rows = [row({ id: 'app-1', friend_id: null, duplicate_kind: 'new' })];
+
+    await send('/api/juku/applications/app-1/link-friend', 'POST', {
+      friendId: 'friend-2',
+      expectedRev: 'rev-app-1',
+    });
+
+    expect(attachStageTagsMock).not.toHaveBeenCalled();
+    expect(state.observed).toEqual([]);
+  });
+
+  test('解除では旧 friend の applied milestone を再導出すべき', async () => {
+    state.rows = [row({ id: 'app-1', friend_id: 'friend-9' })];
+
+    await send('/api/juku/applications/app-1/unlink-friend', 'POST', {
+      expectedRev: 'rev-app-1',
+    });
+
+    expect(state.rederived).toEqual([
+      {
+        lineAccountId: 'acc-1',
+        targets: [{ cohort: '202610', stage: 'applied', subjectKey: 'friend-9' }],
+      },
+    ]);
+  });
+
+  test('解除後の再構成が失敗したら再導出も見送るべき', async () => {
+    state.rows = [row({ id: 'app-1', friend_id: 'friend-9' })];
+    reconcileDuplicatesMock.mockRejectedValueOnce(new Error('conflicted'));
+
+    const res = await send('/api/juku/applications/app-1/unlink-friend', 'POST', {
+      expectedRev: 'rev-app-1',
+    });
+
+    // 古い重複マークのまま再計算すると誤った提出日時を書き、その値は帰属チェックの
+    // 集合に含まれるため自己修復でも直らない。触らなければ次の tick が直す
+    expect(res.status).toBe(200);
+    expect(state.rederived).toEqual([]);
   });
 });
 

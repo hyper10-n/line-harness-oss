@@ -5,6 +5,14 @@ import type { JukuIntegrityResponse } from '@/lib/api'
 import { api } from '@/lib/api'
 import { formatDateTime } from './constants'
 
+/** 説明会 integrity の 4 事象 (Phase 1 §6-4 要件 G) */
+const SEMINAR_EVENT_LABELS: Record<string, string> = {
+  attended_regression: '参加実績が取り消されました',
+  line_user_id_changed: 'LINE ユーザー ID が変わりました',
+  tombstone: '申込が削除されました',
+  cohort_moved: '期が変わりました',
+}
+
 /**
  * 整合エラー一覧 (screens §1-7 / §1-9)。
  * 応募レコードが作られなかった受付済み回答は一覧に行が無いので、ここでしか
@@ -86,8 +94,49 @@ export default function IntegrityErrorList({
     }
   }
 
+  /**
+   * 説明会 integrity の「確認済み」マーク (§10)。`expectedError` に一覧の
+   * `rawError` をそのまま渡す — 表示後に同期が追記していれば 409 になり、
+   * 未確認のイベントを消さずに最新を出し直せる。
+   */
+  const resolveSeminar = async (id: string, rawError: string) => {
+    if (
+      !confirm(
+        '内容を確認したものとして記録します。取り込んだデータとタグは変わりません（帰属の訂正を含む行は日次推移を作り直します）。',
+      )
+    ) {
+      return
+    }
+    setBusyId(id)
+    setError(null)
+    try {
+      const res = await api.juku.seminarIntegrity.resolve(id, rawError)
+      if (!res.success) {
+        setError(
+          res.status === 409
+            ? '表示後に新しい不整合が記録されました。内容を確認してから解消してください'
+            : res.error,
+        )
+        // 409 でも最新を出し直す (差分を見せてから再操作させる)
+        await load()
+        return
+      }
+      await load()
+      onResolved()
+    } catch {
+      setError('解消できませんでした')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  // 旧 worker が動いているローリングデプロイ中は seminar が欠ける
+  const seminar = data?.seminar ?? []
   const isEmpty =
-    data !== null && data.applications.length === 0 && data.orphans.length === 0
+    data !== null &&
+    data.applications.length === 0 &&
+    data.orphans.length === 0 &&
+    seminar.length === 0
 
   return (
     <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4">
@@ -195,6 +244,54 @@ export default function IntegrityErrorList({
                   </li>
                 ))}
               </ul>
+            </section>
+          )}
+
+          {seminar.length > 0 && (
+            <section>
+              <h3 className="text-xs font-bold text-gray-500 mb-1.5">
+                説明会データの不整合（人の判断が必要）
+              </h3>
+              <ul className="divide-y divide-gray-100 border border-gray-200 rounded">
+                {seminar.map((row) => (
+                  <li key={row.id} className="px-3 py-2 text-sm">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-gray-800 truncate">
+                          {row.sessionDate} / {row.lineUserId}
+                          {row.cohort ? `（${row.cohort} 期）` : '（期未割り当て）'}
+                        </p>
+                        <p className="text-[11px] text-gray-400">
+                          {formatDateTime(row.syncedAt)} / 取り込み ID {row.externalId}
+                          {row.friendId === null && ' / 友だち未解決'}
+                        </p>
+                        <ul className="mt-1 space-y-0.5">
+                          {row.events.map((event, index) => (
+                            <li key={index} className="text-[11px] text-red-700">
+                              {SEMINAR_EVENT_LABELS[event.type] ?? event.type}
+                              <span className="ml-1 text-gray-500">
+                                {JSON.stringify(event.detail)}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                      {canManage && (
+                        <button
+                          disabled={busyId === row.id}
+                          onClick={() => void resolveSeminar(row.id, row.rawError)}
+                          className="shrink-0 px-3 py-1 text-xs rounded border border-gray-300 hover:bg-gray-50 disabled:text-gray-300"
+                        >
+                          確認済みにする
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-1 text-[10px] text-gray-400 leading-relaxed">
+                タグは自動では戻しません（経験の記録として残します）。日次推移は、帰属の訂正（LINE ユーザー ID の訂正・期の移動・申込の削除）を含む行だけ、確認済みにした時点で残っている記録から作り直します。参加実績の後退では日次は動きません。maginavi 側を直したうえで内容を確認し、ここで消してください。同期が新しい不整合を見つければ再度記録されます。
+              </p>
             </section>
           )}
         </div>

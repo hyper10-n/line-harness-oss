@@ -47,7 +47,10 @@ const state = {
   unlinkCalls: [] as Array<Record<string, unknown>>,
   archiveResult: { applied: true },
   unarchiveResult: { applied: true },
-  application: { id: 'app-1', line_account_id: 'acc-1' } as Record<string, unknown> | null,
+  application: { id: 'app-1', line_account_id: 'acc-1', friend_id: 'friend-1' } as Record<
+    string,
+    unknown
+  > | null,
   /** 詳細で返す未突合候補と、その友だちの有効応募 (1 件のときだけ直接紐づけ可) */
   candidates: [] as DiagnosisRow[],
   /** 応募に紐づいている診断 (最新 + 過去受診) */
@@ -130,6 +133,17 @@ vi.mock('@line-crm/db', async (importOriginal) => {
     }),
     archiveJukuDiagnosis: vi.fn(async () => state.archiveResult),
     unarchiveJukuDiagnosis: vi.fn(async () => state.unarchiveResult),
+    ensureTagByName: vi.fn(async (_db: unknown, name: string) => `tag:${name}`),
+  };
+});
+
+// 名前導出は本物を使い、付与だけ差し替える (juku-routes.test.ts と同じ方針)
+const attachFunnelTagMock = vi.fn(async (..._args: unknown[]) => ({ added: true }));
+vi.mock('../services/juku-funnel-tags.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/juku-funnel-tags.js')>();
+  return {
+    ...actual,
+    attachFunnelTag: (...args: unknown[]) => attachFunnelTagMock(...args),
   };
 });
 
@@ -174,13 +188,15 @@ beforeEach(() => {
   state.unlinkResult = { unlinked: true };
   state.archiveResult = { applied: true };
   state.unarchiveResult = { applied: true };
-  state.application = { id: 'app-1', line_account_id: 'acc-1' };
+  state.application = { id: 'app-1', line_account_id: 'acc-1', friend_id: 'friend-1' };
   state.candidates = [];
   state.currentDiagnosis = [];
   state.linkCalls = [];
   state.unlinkCalls = [];
   state.autoLinkTarget = null;
   state.writes = [];
+  attachFunnelTagMock.mockClear();
+  attachFunnelTagMock.mockImplementation(async () => ({ added: true }));
 });
 
 describe('GET /api/juku/applications/:id — 未突合の候補 (screens §2-3)', () => {
@@ -318,6 +334,59 @@ describe('POST /api/juku/diagnosis/:id/link', () => {
       linkKind: 'manual',
       expectedCurrentDiagnosisId: null,
       actor: { actorStaffId: 'staff-1', actorName: '横山' },
+    });
+  });
+
+  describe('機械導出タグの付与 (ファネル実装要件定義書 §5.3)', () => {
+    test('紐づけ成功で診断_受診済みを付与すべき', async () => {
+      // Act
+      const res = await post('/api/juku/diagnosis/diag-1/link', {
+        applicationId: 'app-1',
+        expectedCurrentDiagnosisId: null,
+      });
+
+      // Assert
+      expect(res.status).toBe(200);
+      expect(attachFunnelTagMock).toHaveBeenCalledWith(
+        expect.anything(),
+        'friend-1',
+        'tag:診断_受診済み',
+        expect.anything(),
+      );
+    });
+
+    test('CAS 競合で紐づけが失敗したときはタグを付与しないべき', async () => {
+      // Arrange — 読み取り後の割り込みでバッチが 0 行になった
+      state.linkResult = { linked: false, supersededCount: 0 };
+
+      // Act
+      const res = await post('/api/juku/diagnosis/diag-1/link', {
+        applicationId: 'app-1',
+        expectedCurrentDiagnosisId: null,
+      });
+
+      // Assert
+      expect(res.status).toBe(409);
+      expect(attachFunnelTagMock).not.toHaveBeenCalled();
+    });
+
+    test('タグ付与が失敗しても 200 + warnings で返すべき', async () => {
+      // Arrange — 遷移本体 (紐づけ) はコミット済みなので 500 にはしない
+      attachFunnelTagMock.mockImplementation(async () => {
+        throw new Error('tag attach failed');
+      });
+
+      // Act
+      const res = await post('/api/juku/diagnosis/diag-1/link', {
+        applicationId: 'app-1',
+        expectedCurrentDiagnosisId: null,
+      });
+      const body = (await res.json()) as { success: boolean; warnings: string[] };
+
+      // Assert
+      expect(res.status).toBe(200);
+      expect(body.success).toBe(true);
+      expect(body.warnings).toHaveLength(1);
     });
   });
 

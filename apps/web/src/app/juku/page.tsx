@@ -84,7 +84,13 @@ export default function JukuBoardPage() {
   const [rowError, setRowError] = useState<{ id: string; message: string } | null>(null)
   const [bulkRunning, setBulkRunning] = useState(false)
   const [bulkNote, setBulkNote] = useState<string | null>(null)
-  const [integrityOpen, setIntegrityOpen] = useState(false)
+  // `?panel=integrity` で整合エラーパネルを開いた状態で開始する (§8 の導線契約 —
+  // ダッシュボードの警告帯から飛んできたとき、一覧が開く保証まで含めて契約にする)
+  const [integrityOpen, setIntegrityOpen] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('panel') === 'integrity',
+  )
   const lastCheckedIndex = useRef<number | null>(null)
 
   useEffect(() => {

@@ -17,11 +17,12 @@ import {
   createJukuApplication,
   claimJukuConfirmationSending,
   deleteJukuFormDraft,
-  enrollFriendInScenario,
+  ensureTagByName,
   getJukuApplicationByFormSubmissionId,
   getJukuApplicationsForFriendInRound,
   getLineAccountById,
   jstNow,
+  observeJukuMilestones,
   resolveJukuConfirmation,
   setJukuApplicationIntegrityError,
   type Form as DbForm,
@@ -32,6 +33,13 @@ import {
 } from '@line-crm/db';
 import { attachTagAndFireSideEffects } from './friend-tag-attach.js';
 import { fireEvent } from './event-bus.js';
+import {
+  attachFunnelTag,
+  ensureTagScenarioEnrollment,
+  isTagAttached,
+  jukuTagName,
+  refireTagChange,
+} from './juku-funnel-tags.js';
 
 /** on_submit_message_* 未設定のフォーム向けの受付確認文面 */
 const DEFAULT_CONFIRMATION_TEXT =
@@ -67,7 +75,11 @@ export type JukuIntakeStep =
   | 'tag_event'
   | 'scenario'
   | 'confirmation'
-  | 'draft_delete';
+  | 'draft_delete'
+  /** 期コードから導出する `塾<期>_応募` の付与 (ファネル実装要件定義書 §5.3) */
+  | 'funnel_tag'
+  /** 日次推移の applied milestone の観測 (同 §6) */
+  | 'milestone';
 
 export interface JukuIntakeStepFailure {
   step: JukuIntakeStep;
@@ -169,6 +181,8 @@ export async function runJukuIntake(
     await run('draft_delete', () => deleteJukuFormDraft(db, input.form.id, lineUserId));
   }
 
+  await recordFunnelRecords(env, input, failures, run);
+
   await recordIntegrity(db, application.id, failures);
 
   const latest = (await getJukuApplicationByFormSubmissionId(db, input.formSubmissionId))!;
@@ -204,14 +218,12 @@ export async function reconcileDuplicates(
   });
   if (rows.length === 0) return;
 
-  const primaryIndex = findPrimaryIndex(rows);
+  const classification = classifyJukuDuplicates(rows);
   const marks: JukuDuplicateMark[] = [];
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    const isPrimary = i === primaryIndex;
-    const duplicateOf = isPrimary ? null : rows[primaryIndex].id;
-    const duplicateKind = isPrimary ? null : i < primaryIndex ? 'old' : 'new';
+    const { duplicateOf, duplicateKind } = classification[i];
 
     if (row.duplicate_of === duplicateOf && row.duplicate_kind === duplicateKind) continue;
     marks.push({ id: row.id, expectedRev: row.rev, duplicateOf, duplicateKind });
@@ -229,6 +241,35 @@ export async function reconcileDuplicates(
   throw new Error(
     `duplicate reconciliation conflicted (applied ${applied} of ${expected})`,
   );
+}
+
+export interface JukuDuplicateClassification {
+  id: string;
+  duplicateOf: string | null;
+  duplicateKind: 'old' | 'new' | null;
+}
+
+/**
+ * 重複マークの分類 (純関数)。rows は form_submission の created_at 昇順 (同値は
+ * id 昇順) — `getJukuApplicationsForFriendInRound` の並びをそのまま前提にする。
+ *
+ * 自己修復 (ファネル実装要件定義書 §5.4) が「保存済み duplicate_kind を信用せず
+ * 毎回計算した分類」を使うため、規則をここ 1 か所に持って共有する。
+ */
+export function classifyJukuDuplicates(
+  rows: JukuApplicationWithSubmission[],
+): JukuDuplicateClassification[] {
+  if (rows.length === 0) return [];
+
+  const primaryIndex = findPrimaryIndex(rows);
+  return rows.map((row, i) => {
+    const isPrimary = i === primaryIndex;
+    return {
+      id: row.id,
+      duplicateOf: isPrimary ? null : rows[primaryIndex].id,
+      duplicateKind: isPrimary ? null : i < primaryIndex ? 'old' : 'new',
+    };
+  });
 }
 
 /**
@@ -249,76 +290,83 @@ function pendingStepsOf(integrityError: string | null): Set<JukuIntakeStep> {
   }
 }
 
-/**
- * tag_change の再発火。helper 内で発火に到達できなかった分を補う。
- *
- * タグ行が実在するときだけ発火する (INSERT 自体が失敗していた場合に、付いて
- * いないタグのイベントを automation / webhook / scoring へ流さないため)。
- *
- * 残余リスク: 発火に成功した直後・integrity_error の更新前に invocation が
- * 落ちると、次の retry が同じイベントをもう一度発火する。イベント経由の
- * 副作用が二重に走る極小の窓は受容する (発火漏れによる自動化の不発のほうが
- * 検知しにくく、実害が大きいため)。
- */
-async function refireTagChange(
-  db: D1Database,
-  friendId: string,
-  tagId: string,
-): Promise<void> {
-  if (!(await isTagAttached(db, friendId, tagId))) return;
-
-  await fireEvent(db, 'tag_change', { friendId, eventData: { tagId, action: 'add' } });
-}
-
-/** friend_tags に行があるか = タグ INSERT が完了しているか */
-async function isTagAttached(
-  db: D1Database,
-  friendId: string,
-  tagId: string,
-): Promise<boolean> {
-  const row = await db
-    .prepare(`SELECT 1 AS ok FROM friend_tags WHERE friend_id = ? AND tag_id = ?`)
-    .bind(friendId, tagId)
-    .first<{ ok: number }>();
-  return Boolean(row);
-}
-
 /** rows は form_submission の created_at 昇順 (同値は id 昇順) で渡る */
 function findPrimaryIndex(rows: JukuApplicationWithSubmission[]): number {
   const settledIndex = rows.findIndex((r) => JUKU_SETTLED_STATUSES.includes(r.status));
   return settledIndex >= 0 ? settledIndex : rows.length - 1;
 }
 
-/**
- * tag_added シナリオの登録を保証する。attachTagAndFireSideEffects の内部処理と
- * 同じ規則だが、そちらの `added` フラグに依存しないので、タグ付与後に落ちた
- * intake を retry で復旧できる。
- *
- * enrollFriendInScenario の INSERT OR IGNORE は部分 UNIQUE
- * (friend_id, scenario_id) WHERE status != 'completed' に守られるが、完了済み
- * 登録は素通しするため、状態を問わない既登録チェックを添えて二重登録を防ぐ。
- */
-async function ensureTagScenarioEnrollment(
-  db: D1Database,
-  friendId: string,
-  tagId: string,
-): Promise<void> {
-  const scenarios = await db
-    .prepare(
-      `SELECT id FROM scenarios
-        WHERE trigger_type = 'tag_added' AND trigger_tag_id = ? AND is_active = 1`,
-    )
-    .bind(tagId)
-    .all<{ id: string }>();
+/** 重複判定が済んでいない応募を保留するときの記録 */
+const DUPLICATE_UNRESOLVED = '重複判定が未完了のため保留しました';
 
-  for (const scenario of scenarios.results) {
-    const existing = await db
-      .prepare(`SELECT id FROM friend_scenarios WHERE friend_id = ? AND scenario_id = ?`)
-      .bind(friendId, scenario.id)
-      .first<{ id: string }>();
-    if (existing) continue;
-    await enrollFriendInScenario(db, friendId, scenario.id);
+/**
+ * 集客ファネルの機械導出タグ (`塾<期>_応募`) と日次 milestone (applied) の記録。
+ *
+ * 重複判定が済んでいない応募には付けない — 現行 intake は duplicate 失敗後も続行し、
+ * 判定前に読んだ application を使い続けるので、条件を付けないと後で重複と確定する
+ * 応募へ剥奪不能なタグと誤った初到達日が残る。
+ */
+async function recordFunnelRecords(
+  env: JukuIntakeEnv,
+  input: JukuIntakeInput,
+  failures: JukuIntakeStepFailure[],
+  run: (step: JukuIntakeStep, fn: () => Promise<void>) => Promise<void>,
+): Promise<void> {
+  const db = env.DB;
+
+  if (failures.some((failure) => failure.step === 'duplicate')) {
+    // retry で解消する (再構成が通れば同じ関数の呼び直しで続きが動く)
+    failures.push({ step: 'funnel_tag', error: DUPLICATE_UNRESOLVED });
+    failures.push({ step: 'milestone', error: DUPLICATE_UNRESOLVED });
+    return;
   }
+
+  let settled: JukuApplicationRow | null;
+  try {
+    settled = await getJukuApplicationByFormSubmissionId(db, input.formSubmissionId);
+  } catch (err) {
+    // 再読込自体の一時失敗で intake 全体を 500 化させない。retry で解消する
+    failures.push({ step: 'funnel_tag', error: errorText(err) });
+    failures.push({ step: 'milestone', error: errorText(err) });
+    return;
+  }
+
+  const friendId = settled?.friend_id;
+  // 正常な重複応募・未紐づけ応募は対象外として正常スキップする。failures に記録
+  // すると、解消不能な整合エラーとして恒久的に残ってしまう
+  if (!settled || !friendId || settled.duplicate_kind !== null) return;
+
+  await run('funnel_tag', async () => {
+    const tagId = await ensureTagByName(db, jukuTagName(settled.cohort, 'applied'));
+    await attachFunnelTag(db, friendId, tagId, {
+      push: { defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN, workerUrl: env.WORKER_URL },
+    });
+  });
+
+  await run('milestone', async () => {
+    const submittedAt = await submissionCreatedAt(db, input.formSubmissionId);
+    if (!submittedAt) return;
+    await observeJukuMilestones(db, settled.line_account_id, [
+      {
+        cohort: settled.cohort,
+        stage: 'applied',
+        subjectKey: friendId,
+        reachedAt: submittedAt,
+      },
+    ]);
+  });
+}
+
+/** applied の初到達日時は提出日時 (既存仕様の submittedAt と同一定義) */
+async function submissionCreatedAt(
+  db: D1Database,
+  formSubmissionId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT created_at FROM form_submissions WHERE id = ?`)
+    .bind(formSubmissionId)
+    .first<{ created_at: string }>();
+  return row?.created_at ?? null;
 }
 
 /** 応募控えの組み立て。失敗しても受付確認自体は送るので、例外は空文字に落とす */

@@ -25,6 +25,13 @@ interface Env {
   LINE_HARNESS_WEBHOOK_URL: string;
   /** マジタク API の Webhook URL (例: https://webhook-production.magical-pass.app/line/webhook) */
   MAGITAKU_WEBHOOK_URL: string;
+  /**
+   * maginavi の Webhook URL (例: https://maginavi.example/api/line/webhook)
+   *
+   * **optional** — maginavi 本番公開まで未設定で運用し、その間は転送先に含めない
+   * (空文字の URL へ fetch して毎回失敗ログを出さないため)。
+   */
+  MAGINAVI_WEBHOOK_URL?: string;
 }
 
 // LINEのwebhook payloadは高々数十KB。上限は防御目的の余裕値
@@ -117,6 +124,9 @@ async function relayToTargets(
     { name: 'lstep', url: env.LSTEP_WEBHOOK_URL },
     { name: 'line-harness', url: env.LINE_HARNESS_WEBHOOK_URL },
     { name: 'magitaku', url: env.MAGITAKU_WEBHOOK_URL },
+    // maginavi だけ条件付き: 未設定でも既存 3 本の挙動を 1 bit も変えないため、
+    // 他の 3 本の「未設定なら fetch が失敗してログに出る」挙動には合わせない
+    ...(env.MAGINAVI_WEBHOOK_URL ? [{ name: 'maginavi', url: env.MAGINAVI_WEBHOOK_URL }] : []),
   ];
 
   const results = await Promise.allSettled(

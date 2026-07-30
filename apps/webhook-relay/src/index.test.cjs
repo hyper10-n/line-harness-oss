@@ -13,12 +13,19 @@ function sign(body, secret = CHANNEL_SECRET) {
   return crypto.createHmac('sha256', secret).update(body).digest('base64');
 }
 
-function createEnv() {
+const MAGINAVI_URL = 'https://maginavi.example/api/line/webhook';
+
+/**
+ * 既定は maginavi 未設定（本番公開までの運用状態）。4 本目を見るテストだけ
+ * `createEnv({ MAGINAVI_WEBHOOK_URL })` で足す。
+ */
+function createEnv(overrides = {}) {
   return {
     LINE_CHANNEL_SECRET: CHANNEL_SECRET,
     LSTEP_WEBHOOK_URL: 'https://lstep.example/webhook',
     LINE_HARNESS_WEBHOOK_URL: 'https://harness.example/webhook',
     MAGITAKU_WEBHOOK_URL: 'https://magitaku.example/line/webhook',
+    ...overrides,
   };
 }
 
@@ -185,6 +192,78 @@ test('1系統の転送が失敗しても他の系統への転送は完了すべ�
       'https://lstep.example/webhook',
       'https://harness.example/webhook',
       'https://magitaku.example/line/webhook',
+    ],
+  );
+});
+
+test('MAGINAVI_WEBHOOK_URL が設定されている場合は4本目へも無改変で転送すべき', async (t) => {
+  const { calls, restore } = mockFetch();
+  t.after(restore);
+
+  const ctx = createExecutionContext();
+  const response = await worker.fetch(
+    postRequest(),
+    createEnv({ MAGINAVI_WEBHOOK_URL: MAGINAVI_URL }),
+    ctx,
+  );
+  await ctx.drain();
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    [
+      'https://lstep.example/webhook',
+      'https://harness.example/webhook',
+      'https://magitaku.example/line/webhook',
+      MAGINAVI_URL,
+    ],
+  );
+  const maginaviCall = calls.find((call) => call.url === MAGINAVI_URL);
+  assert.equal(maginaviCall.body, BODY);
+  assert.equal(maginaviCall.signature, sign(BODY));
+  assert.equal(maginaviCall.contentType, 'application/json');
+});
+
+test('MAGINAVI_WEBHOOK_URL が未設定の場合は従来の3本のみへ転送すべき', async (t) => {
+  const { calls, restore } = mockFetch();
+  t.after(restore);
+
+  const ctx = createExecutionContext();
+  const response = await worker.fetch(postRequest(), createEnv(), ctx);
+  await ctx.drain();
+
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 3);
+  // 空文字 URL への fetch も発生しない（未設定なら転送先に入れない）
+  assert.equal(calls.some((call) => String(call.url).includes('maginavi')), false);
+  assert.equal(calls.some((call) => !call.url), false);
+});
+
+test('4本目の転送が失敗しても他の3本と200応答に影響しないべき', async (t) => {
+  const { calls, restore } = mockFetch((url) => {
+    if (String(url).includes('maginavi')) {
+      throw new Error('connection refused');
+    }
+    return new Response('ok', { status: 200 });
+  });
+  t.after(restore);
+
+  const ctx = createExecutionContext();
+  const response = await worker.fetch(
+    postRequest(),
+    createEnv({ MAGINAVI_WEBHOOK_URL: MAGINAVI_URL }),
+    ctx,
+  );
+  await ctx.drain();
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    [
+      'https://lstep.example/webhook',
+      'https://harness.example/webhook',
+      'https://magitaku.example/line/webhook',
+      MAGINAVI_URL,
     ],
   );
 });

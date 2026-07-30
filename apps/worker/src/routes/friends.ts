@@ -18,6 +18,29 @@ import type { Env } from '../index.js';
 const friends = new Hono<Env>();
 
 /**
+ * 複合タグ絞り込みの 1 パラメータあたりの上限 (実装要件定義書 §9)。
+ * EXISTS / NOT EXISTS を id ごとに AND で足すので、無制限に受けると
+ * 1 クエリの bind 数 (D1 は 100) を超えて SELECT 自体が失敗する。
+ */
+const MAX_TAG_FILTER_IDS = 10;
+
+/** `?metadata.*` は自由なクエリ文字列で増やせるので、bind 予算のために上限を持つ */
+const MAX_METADATA_FILTERS = 20;
+
+/** カンマ区切りのタグ id。空要素は落とし、重複は畳む */
+function parseTagIdList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return [
+    ...new Set(
+      raw
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/**
  * Convert a D1 snake_case Friend row to the shared camelCase shape.
  *
  * Bare-row variant — emits ONLY columns that exist on the friends table.
@@ -85,6 +108,19 @@ friends.get('/api/friends', async (c) => {
     const limit = Number(c.req.query('limit') ?? '50');
     const offset = Number(c.req.query('offset') ?? '0');
     const tagId = c.req.query('tagId');
+    // ?tagIdsAll=a,b / ?tagIdsNone=c — ダッシュボードの段クリック導線が使う複合条件
+    // (§9)。既存の単一 `tagId` とも併用でき、既存の挙動は変わらない
+    const tagIdsAll = parseTagIdList(c.req.query('tagIdsAll'));
+    const tagIdsNone = parseTagIdList(c.req.query('tagIdsNone'));
+    if (tagIdsAll.length > MAX_TAG_FILTER_IDS || tagIdsNone.length > MAX_TAG_FILTER_IDS) {
+      return c.json(
+        {
+          success: false,
+          error: `tagIdsAll / tagIdsNone は最大 ${MAX_TAG_FILTER_IDS} 件までです`,
+        },
+        400,
+      );
+    }
     const lineAccountId = c.req.query('lineAccountId');
     const search = c.req.query('search');
     // ?includeTags=false skips per-row tag enrichment (N+1 of getFriendTags
@@ -118,6 +154,16 @@ friends.get('/api/friends', async (c) => {
     if (tagId) {
       conditions.push('EXISTS (SELECT 1 FROM friend_tags ft WHERE ft.friend_id = f.id AND ft.tag_id = ?)');
       binds.push(tagId);
+    }
+    // 「含む」は AND (すべて持つ) / 「含まない」は NOT EXISTS。句形は
+    // services/segment-query.ts の tag_exists / tag_not_exists を踏襲する
+    for (const id of tagIdsAll) {
+      conditions.push('EXISTS (SELECT 1 FROM friend_tags ft WHERE ft.friend_id = f.id AND ft.tag_id = ?)');
+      binds.push(id);
+    }
+    for (const id of tagIdsNone) {
+      conditions.push('NOT EXISTS (SELECT 1 FROM friend_tags ft WHERE ft.friend_id = f.id AND ft.tag_id = ?)');
+      binds.push(id);
     }
     if (lineAccountId) {
       conditions.push('f.line_account_id = ?');
@@ -153,12 +199,28 @@ friends.get('/api/friends', async (c) => {
     }
     // Metadata filters: ?metadata.key=value (e.g. ?metadata.monthly_cost=〜100万円)
     const url = new URL(c.req.url);
+    const metadataFilters: Array<[string, string]> = [];
     for (const [key, value] of url.searchParams.entries()) {
       if (key.startsWith('metadata.')) {
-        const metaKey = key.slice('metadata.'.length);
-        conditions.push(`json_extract(f.metadata, '$.' || ?) = ?`);
-        binds.push(metaKey, value);
+        metadataFilters.push([key.slice('metadata.'.length), value]);
       }
+    }
+    // Each metadata filter costs 2 binds, and tag filters can add up to 20 more.
+    // D1 caps a single query at 100 binds, so an unbounded metadata fan-out
+    // (query strings are free-form) can make the SELECT itself fail. Reject
+    // early with 400 instead of surfacing a D1 error as a 500.
+    if (metadataFilters.length > MAX_METADATA_FILTERS) {
+      return c.json(
+        {
+          success: false,
+          error: `metadata フィルタは最大 ${MAX_METADATA_FILTERS} 件までです`,
+        },
+        400,
+      );
+    }
+    for (const [metaKey, value] of metadataFilters) {
+      conditions.push(`json_extract(f.metadata, '$.' || ?) = ?`);
+      binds.push(metaKey, value);
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 

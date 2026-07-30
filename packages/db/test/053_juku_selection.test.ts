@@ -71,19 +71,23 @@ describe('053_juku_selection', () => {
       )
       .all()
       .map((r) => (r as { name: string }).name);
-    expect(names).toEqual([
-      'friend_selection_flags',
-      'juku_activity_log',
-      'juku_applications',
-      'juku_classes',
-      'juku_diagnosis_results',
-      'juku_form_drafts',
-      'juku_form_settings',
-      'juku_idempotency_keys',
-      'juku_notification_runs',
-      'juku_notification_tests',
-      'juku_notifications',
-    ]);
+    // 完全一致では見ない: 後続の migration (055 の集客ファネル 3 テーブル等) が
+    // 同じ接頭辞でテーブルを足すため、053 の 11 テーブルの存在だけを担保する
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'friend_selection_flags',
+        'juku_activity_log',
+        'juku_applications',
+        'juku_classes',
+        'juku_diagnosis_results',
+        'juku_form_drafts',
+        'juku_form_settings',
+        'juku_idempotency_keys',
+        'juku_notification_runs',
+        'juku_notification_tests',
+        'juku_notifications',
+      ]),
+    );
   });
 
   it('10月期の 10 クラスが seed され、再適用しても増えないべき', () => {

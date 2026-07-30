@@ -615,6 +615,21 @@ CREATE TABLE juku_form_settings (
   UNIQUE (cohort, round)
 );
 
+CREATE TABLE juku_funnel_milestones (
+  id              TEXT PRIMARY KEY,
+  line_account_id TEXT NOT NULL REFERENCES line_accounts (id),
+  cohort          TEXT NOT NULL,
+  stage           TEXT NOT NULL,
+  -- seminar_* = line_user_id / applied = friend_id
+  subject_key     TEXT NOT NULL,
+  reached_at      TEXT NOT NULL,
+  -- reached_at の JST 日付 (YYYY-MM-DD)。集計キー
+  reached_on      TEXT NOT NULL,
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (line_account_id, cohort, stage, subject_key)
+);
+
 CREATE TABLE juku_idempotency_keys (
   key                TEXT PRIMARY KEY,
   form_id            TEXT NOT NULL REFERENCES forms (id) ON DELETE CASCADE,
@@ -684,6 +699,37 @@ CREATE TABLE juku_notifications (
   updated_at                 TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
   -- 「1 応募者 × 1 種別は 1 回まで」の DB 保証
   UNIQUE (application_id, type)
+);
+
+CREATE TABLE juku_seminar_registrations (
+  id                TEXT PRIMARY KEY,
+  line_account_id   TEXT NOT NULL REFERENCES line_accounts (id),
+  external_id       TEXT NOT NULL,
+  line_user_id      TEXT NOT NULL,
+  -- 友だち削除でミラー行は残す (再解決可能なので取りこぼしにしない)
+  friend_id         TEXT REFERENCES friends (id) ON DELETE SET NULL,
+  -- NULL 可。期設定に該当しない行も必ず保存する (捨てると増分同期で二度と取れない)
+  cohort            TEXT,
+  session_id        TEXT NOT NULL,
+  session_date      TEXT NOT NULL,
+  session_start_at  TEXT NOT NULL,
+  status            TEXT NOT NULL CHECK (status IN ('registered','cancelled','attended')),
+  attended_at       TEXT,
+  registered_at     TEXT NOT NULL,
+  deleted_at        TEXT,
+  source_updated_at TEXT NOT NULL,
+  integrity_error   TEXT,
+  synced_at         TEXT NOT NULL,
+  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (line_account_id, external_id)
+);
+
+CREATE TABLE juku_tag_effect_pending (
+  friend_id      TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
+  tag_id         TEXT NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+  tag_preexisted INTEGER NOT NULL DEFAULT 0 CHECK (tag_preexisted IN (0, 1)),
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  PRIMARY KEY (friend_id, tag_id)
 );
 
 CREATE TABLE line_accounts (
@@ -1177,6 +1223,14 @@ CREATE INDEX idx_friends_user_id ON friends (user_id);
 CREATE INDEX idx_health_logs_account ON account_health_logs (line_account_id);
 
 CREATE INDEX idx_idempotency_expires ON booking_idempotency_keys (expires_at);
+
+CREATE INDEX idx_jfm_daily ON juku_funnel_milestones (line_account_id, cohort, stage, reached_on);
+
+CREATE INDEX idx_jsr_account_cohort ON juku_seminar_registrations (line_account_id, cohort);
+
+CREATE INDEX idx_jsr_friend        ON juku_seminar_registrations (friend_id);
+
+CREATE INDEX idx_jsr_line_user     ON juku_seminar_registrations (line_user_id);
 
 CREATE INDEX idx_juku_activity_log_app
   ON juku_activity_log (application_id, created_at);

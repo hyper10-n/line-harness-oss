@@ -46,6 +46,28 @@ export async function createTag(
     .first<Tag>())!;
 }
 
+/**
+ * 機械導出タグの find-or-create (実装要件定義書 §2.2)。
+ *
+ * `tags` は OA スコープを持たない (name UNIQUE) ため、名前はグローバルに 1 行へ
+ * 収束させ、人への帰属スコープは friend_tags → friends.line_account_id 側で閉じる。
+ * 並行呼び出しでも UNIQUE(name) が衝突を吸収するので 1 行になる。
+ * color / created_at はスキーマの DEFAULT に任せる。
+ */
+export async function ensureTagByName(db: D1Database, name: string): Promise<string> {
+  await db
+    .prepare(`INSERT OR IGNORE INTO tags (id, name) VALUES (?, ?)`)
+    .bind(crypto.randomUUID(), name)
+    .run();
+
+  const row = await db
+    .prepare(`SELECT id FROM tags WHERE name = ?`)
+    .bind(name)
+    .first<{ id: string }>();
+  if (!row) throw new Error(`tag ensure failed for name=${name}`);
+  return row.id;
+}
+
 export async function deleteTag(db: D1Database, id: string): Promise<void> {
   await db.prepare(`DELETE FROM tags WHERE id = ?`).bind(id).run();
 }

@@ -11,6 +11,7 @@ import {
   getJukuApplicationByFormSubmissionId,
   getJukuApplicationsForFriendInRound,
 } from '../src/juku-applications.js';
+import { ensureTagByName } from '../src/tags.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(__dirname, '..');
@@ -463,5 +464,86 @@ describe('applyJukuTransition', () => {
     expect(row).toMatchObject({ status: 'waitlisted', class_code: null });
     const logs = sqlite.prepare(`SELECT COUNT(*) AS c FROM juku_activity_log`).get() as { c: number };
     expect(logs.c).toBe(0);
+  });
+
+  // 集客ファネル: 状態変更とタグ副作用の意図の記録を原子化する (§5.3)
+  describe('tagEffect の同梱', () => {
+    async function seedTag(): Promise<string> {
+      return ensureTagByName(db, '塾202610_当選');
+    }
+
+    function pendingRows(): Array<{ friend_id: string; tag_preexisted: number }> {
+      return sqlite
+        .prepare(`SELECT friend_id, tag_preexisted FROM juku_tag_effect_pending`)
+        .all() as Array<{ friend_id: string; tag_preexisted: number }>;
+    }
+
+    test('遷移成功時に pending を作り claimed を返すべき', async () => {
+      const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+      const tagId = await seedTag();
+
+      const result = await applyJukuTransition(db, {
+        ...baseTransition(app.id, app.rev),
+        tagEffect: { friendId: 'friend-1', tagId },
+      });
+
+      expect(result).toMatchObject({ applied: true, tagPendingClaimed: true });
+      expect(pendingRows()).toEqual([{ friend_id: 'friend-1', tag_preexisted: 0 }]);
+    });
+
+    test('タグが既に付いていれば tag_preexisted=1 で記録すべき', async () => {
+      const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+      const tagId = await seedTag();
+      sqlite
+        .prepare(`INSERT INTO friend_tags (friend_id, tag_id) VALUES ('friend-1', ?)`)
+        .run(tagId);
+
+      await applyJukuTransition(db, {
+        ...baseTransition(app.id, app.rev),
+        tagEffect: { friendId: 'friend-1', tagId },
+      });
+
+      expect(pendingRows()).toEqual([{ friend_id: 'friend-1', tag_preexisted: 1 }]);
+    });
+
+    test('以前からの pending が残っていれば claimed=false になるべき', async () => {
+      const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+      const tagId = await seedTag();
+      sqlite
+        .prepare(
+          `INSERT INTO juku_tag_effect_pending (friend_id, tag_id, tag_preexisted, created_at)
+           VALUES ('friend-1', ?, 0, '2026-07-01T00:00:00.000+09:00')`,
+        )
+        .run(tagId);
+
+      const result = await applyJukuTransition(db, {
+        ...baseTransition(app.id, app.rev),
+        tagEffect: { friendId: 'friend-1', tagId },
+      });
+
+      expect(result).toMatchObject({ applied: true, tagPendingClaimed: false });
+    });
+
+    test('楽観競合では pending も書かれないべき', async () => {
+      const app = await createJukuApplication(db, baseInput('sub-old', 'friend-1'));
+      const tagId = await seedTag();
+
+      const result = await applyJukuTransition(db, {
+        ...baseTransition(app.id, 'stale-rev'),
+        tagEffect: { friendId: 'friend-1', tagId },
+      });
+
+      expect(result).toMatchObject({ applied: false, tagPendingClaimed: false });
+      expect(pendingRows()).toEqual([]);
+    });
+
+    test('tagEffect なしの遷移は pending を作らないべき', async () => {
+      const app = await createJukuApplication(db, baseInput('sub-old', null));
+
+      const result = await applyJukuTransition(db, baseTransition(app.id, app.rev));
+
+      expect(result).toMatchObject({ applied: true, tagPendingClaimed: false });
+      expect(pendingRows()).toEqual([]);
+    });
   });
 });

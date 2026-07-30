@@ -32,6 +32,9 @@ import type {
   EntryRouteFunnel,
   TrafficPool,
   PoolAccount,
+  JukuDashboardResponse,
+  JukuSeminarCohortWindow,
+  JukuSeminarIntegrityEvent,
 } from '@line-crm/shared'
 
 /** Affiliate offer (案件) as returned by the worker. */
@@ -155,6 +158,13 @@ export type FriendListParams = {
   sort?: 'recent' | 'oldest'
   /** `unhandled` で「最新が未返信の incoming」だけに絞る (サーバ側 SQL filter). */
   handled?: 'unhandled'
+  /**
+   * 複合タグ絞り込み (worker §9)。`tagIdsAll` は全部持つ (AND)、`tagIdsNone` は
+   * 持たない (NOT)。各最大 10 件で、超えるとサーバーが 400 を返す。
+   * 単一 `tagId` とも併用できる。
+   */
+  tagIdsAll?: string[]
+  tagIdsNone?: string[]
 }
 
 export type FriendWithTags = Friend & { tags: Tag[] }
@@ -600,6 +610,25 @@ export type JukuIntegrityResponse = {
     applicantName: string | null
     createdAt: string
   }>
+  /**
+   * 説明会ミラーの不整合 (§10)。cohort では絞らない (期未割り当て・期移動の行こそ
+   * 見る必要がある)。**`rawError` は解消 API の `expectedError` にそのまま渡す** —
+   * 解析済み events から組み直すとキー順の差で必ず 409 になる。
+   * 旧 worker が動いているローリングデプロイ中は欠けるので optional。
+   */
+  seminar?: Array<{
+    id: string
+    lineAccountId: string
+    externalId: string
+    lineUserId: string
+    friendId: string | null
+    cohort: string | null
+    sessionId: string
+    sessionDate: string
+    events: JukuSeminarIntegrityEvent[]
+    rawError: string
+    syncedAt: string
+  }>
 }
 
 export const api = {
@@ -615,6 +644,8 @@ export const api = {
       if (params?.includeChatStatus) query.includeChatStatus = 'true'
       if (params?.sort) query.sort = params.sort
       if (params?.handled) query.handled = params.handled
+      if (params?.tagIdsAll?.length) query.tagIdsAll = params.tagIdsAll.join(',')
+      if (params?.tagIdsNone?.length) query.tagIdsNone = params.tagIdsNone.join(',')
       return fetchApi<ApiResponse<PaginatedResponse<FriendListItem>>>(
         '/api/friends?' + new URLSearchParams(query)
       )
@@ -2073,6 +2104,35 @@ export const api = {
         fetchApi<ApiResponse<{ formId: string; isOpen: boolean }>>('/api/juku/form-settings', {
           method: 'PUT',
           body: JSON.stringify(body),
+        }),
+    },
+    /** 集客ダッシュボード (§7)。owner / admin 限定 (staff はサーバーで 403) */
+    dashboard: (params: { cohort?: string; round?: number | null } = {}) => {
+      const query = new URLSearchParams()
+      if (params.cohort) query.set('cohort', params.cohort)
+      if (params.round != null) query.set('round', String(params.round))
+      const qs = query.toString()
+      return fetchApi<ApiResponse<JukuDashboardResponse>>(
+        `/api/juku/dashboard${qs ? `?${qs}` : ''}`,
+      )
+    },
+    /** 期設定と取り込み先 OA (§2.3)。重複・別 OA 設定はサーバーが 400 / 409 を返す */
+    seminarSyncConfig: {
+      save: (body: { lineAccountId: string; cohorts: JukuSeminarCohortWindow[] }) =>
+        jukuWrite<{ lineAccountId: string; cohorts: JukuSeminarCohortWindow[] }>(
+          '/api/juku/seminar-sync-config',
+          { method: 'PUT', body: JSON.stringify(body) },
+        ),
+    },
+    seminarIntegrity: {
+      /**
+       * 「確認済み」マーク (§10)。`expectedError` は一覧の `rawError` をそのまま渡す。
+       * 表示後に同期が追記していれば 409 + 最新の events が返る。
+       */
+      resolve: (id: string, expectedError: string) =>
+        jukuWrite<{ id: string }>(`/api/juku/integrity/seminar/${id}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ expectedError }),
         }),
     },
   },

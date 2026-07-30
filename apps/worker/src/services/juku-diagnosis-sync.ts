@@ -1,12 +1,16 @@
 import {
+  ensureTagByName,
   findJukuAutoLinkTarget,
   getAccountSetting,
+  getJukuApplicationById,
   getJukuFormSettingsList,
   linkJukuDiagnosis,
   toJstString,
   upsertJukuDiagnosisResult,
   wasJukuDiagnosisManuallyUnlinked,
 } from '@line-crm/db';
+import { DIAGNOSIS_TAG, attachFunnelTag } from './juku-funnel-tags.js';
+import type { ImmediatePushContext } from './immediate-first-step.js';
 
 // =============================================================================
 // 志望校選び塾 — 診断結果の取り込み adapter (実装要件定義書 §3 / §7 判断 #5)
@@ -159,6 +163,48 @@ async function recordSyncStatus(db: D1Database, patch: SyncStatus): Promise<void
 }
 
 /**
+ * env (診断 I/F 合意待ちのため型は unknown) から push context を安全に取り出す。
+ * 取り出せなければ undefined を返し、attachFunnelTag は push なしで進む
+ * (シナリオ登録自体は行われるが、delay-0 の最初のステップは cron 配信待ちになる)。
+ */
+function pushContextFromEnv(env: unknown): ImmediatePushContext | undefined {
+  if (typeof env !== 'object' || env === null) return undefined;
+  const token = (env as Record<string, unknown>).LINE_CHANNEL_ACCESS_TOKEN;
+  if (typeof token !== 'string') return undefined;
+  const workerUrl = (env as Record<string, unknown>).WORKER_URL;
+  return {
+    defaultAccessToken: token,
+    workerUrl: typeof workerUrl === 'string' ? workerUrl : undefined,
+  };
+}
+
+/**
+ * 自動紐づけ成功時の `診断_受診済み` (ファネル実装要件定義書 §5.3)。
+ *
+ * タグの失敗で同期を巻き戻さない — 例外を投げると lastError が記録されて
+ * チェックポイントが据え置かれ、紐づけ済みの結果を毎回取り直すことになる。
+ * 付与の完遂は pending 台帳 + 自己修復が保証する。
+ *
+ * push context を渡す — 手動紐づけ経路 (routes/juku.ts の attachDiagnosisTag) と
+ * 挙動を揃え、delay-0 シナリオの最初のステップを cron 待ちにせず即時配信する。
+ */
+async function attachDiagnosisTag(
+  db: D1Database,
+  applicationId: string,
+  push: ImmediatePushContext | undefined,
+): Promise<void> {
+  try {
+    const application = await getJukuApplicationById(db, applicationId);
+    if (!application?.friend_id) return;
+
+    const tagId = await ensureTagByName(db, DIAGNOSIS_TAG);
+    await attachFunnelTag(db, application.friend_id, tagId, { push });
+  } catch (err) {
+    console.error('juku-diagnosis-sync tag attach error:', err);
+  }
+}
+
+/**
  * 診断結果の定期突合 (6h tick。§7 判断 #6)。
  *
  * 自動紐づけの条件は spec §7.3.1 のとおり「LINE userId で解決した友だちの有効応募
@@ -259,7 +305,10 @@ export async function syncJukuDiagnosis(
         actor: SYSTEM_ACTOR,
         snapshot: { externalId: latest.external_id, takenAt: latest.taken_at },
       });
-      if (linked) autoLinked += 1;
+      if (linked) {
+        autoLinked += 1;
+        await attachDiagnosisTag(db, target.applicationId, pushContextFromEnv(env));
+      }
     }
 
     await recordSyncStatus(db, { lastSuccessAt: toJstString(now), lastError: null });

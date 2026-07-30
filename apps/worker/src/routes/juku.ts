@@ -1,12 +1,23 @@
 import { Hono, type Context } from 'hono';
 import {
   addFriendSelectionFlag,
+  aggregateJukuDailySeries,
+  aggregateJukuFriendAddDaily,
+  aggregateJukuSeminarKpi,
   applyJukuTransition,
   archiveJukuDiagnosis,
   claimJukuNotificationRun,
   clearJukuDuplicate,
+  clearJukuSeminarIntegrityError,
   closeJukuNotificationRun,
+  countJukuApplicationPersons,
+  countJukuOpenSeats,
+  countJukuSeminarApplicationOverlap,
+  countJukuSeminarHealth,
+  countJukuSeminarRows,
   countUnmatchedJukuDiagnosisByLineUser,
+  emptyJukuSeminarKpi,
+  ensureTagByName,
   finalizeJukuNotificationRun,
   getAccountSetting,
   findJukuAutoLinkTarget,
@@ -19,9 +30,12 @@ import {
   getJukuFormSettings,
   getJukuFormSettingsList,
   getJukuMaxWaitlistRank,
+  getJukuMilestoneDateBounds,
   getJukuNotificationRunById,
+  getJukuSeminarRegistrationById,
   getLatestJukuNotificationTest,
   getLineAccountById,
+  getTagIdsByNames,
   getTemplateById,
   linkJukuDiagnosis,
   listActiveJukuNotificationRuns,
@@ -35,14 +49,20 @@ import {
   listJukuNotificationsForApplication,
   listJukuNotificationsForCohort,
   listJukuOrphanSubmissions,
+  listJukuSeminarCohortAccounts,
+  listJukuSeminarSessionStats,
+  listJukuSeminarSyncConfigRows,
   listUnmatchedJukuDiagnosis,
+  observeJukuMilestones,
   parseExpectedTargets,
   patchJukuApplication,
+  rederiveJukuMilestones,
   recordJukuAltContact,
   removeFriendSelectionFlag,
   resolveJukuConfirmationManually,
   resolveJukuNotificationManually,
   saveJukuNotificationTest,
+  saveJukuSeminarSyncConfig,
   searchJukuFriendCandidates,
   setJukuApplicationFriend,
   setJukuApplicationIntegrityError,
@@ -61,7 +81,16 @@ import {
   type JukuNotificationRunRow,
   type JukuNotificationTypeCode,
 } from '@line-crm/db';
-import type { JukuApplicationStatus } from '@line-crm/shared';
+import type {
+  JukuApplicationStatus,
+  JukuDashboardDailySeries,
+  JukuDashboardFunnelStage,
+  JukuDashboardPersonCount,
+  JukuDashboardResponse,
+  JukuSeminarCohortWindow,
+  JukuSeminarIntegrityEvent,
+  JukuSeminarSyncConfig,
+} from '@line-crm/shared';
 import { requireRole } from '../middleware/role-guard.js';
 import {
   canTransition,
@@ -74,6 +103,22 @@ import {
   type JukuTransitionAction,
 } from '../services/juku-state.js';
 import { reconcileDuplicates, runJukuIntake } from '../services/juku-intake.js';
+import {
+  DIAGNOSIS_TAG,
+  attachFunnelTag,
+  attachJukuApplicationStageTags,
+  jukuStatusTagName,
+  seminarTagNames,
+} from '../services/juku-funnel-tags.js';
+import {
+  JUKU_SEMINAR_SYNC_STATUS_KEY,
+  normalizeJstTimestamp,
+  parseJukuSeminarSyncConfig,
+  parseJukuSeminarSyncStatus,
+  parseSeminarIntegrityEvents,
+  seminarRederiveTargets,
+} from '../services/juku-seminar-sync.js';
+import type { ImmediatePushContext } from '../services/immediate-first-step.js';
 import {
   NOTIFICATION_TARGET_STATUS,
   NOTIFICATION_TYPES,
@@ -260,6 +305,165 @@ function serializeApplicationState(application: JukuApplicationWithAnswers) {
   };
 }
 
+// ─── 集客ファネルのタグ付与フック (ファネル実装要件定義書 §5.3) ───────────────
+
+const FUNNEL_TAG_WARNING =
+  'タグの付与が完了していません。次回の自動修復で補われます';
+
+function pushContextOf(c: Context<Env>): ImmediatePushContext {
+  return {
+    defaultAccessToken: c.env.LINE_CHANNEL_ACCESS_TOKEN,
+    workerUrl: c.env.WORKER_URL,
+  };
+}
+
+/**
+ * 遷移先の段タグを事前解決する。**friend 未紐づけの応募では null** —
+ * 経験の記録は同バッチの activity_log が担い、後日の紐づけ時に遡及付与される。
+ *
+ * tags テーブルへの書き込みが失敗しても遷移自体は通す (タグは自己修復が
+ * activity_log の履歴から復元できる)。
+ */
+async function resolveTransitionTagEffect(
+  db: D1Database,
+  application: { cohort: string; friend_id: string | null },
+  toStatus: JukuApplicationStatus,
+): Promise<{ effect: { friendId: string; tagId: string } | null; warnings: string[] }> {
+  const friendId = application.friend_id;
+  if (!friendId) return { effect: null, warnings: [] };
+
+  const name = jukuStatusTagName(application.cohort, toStatus);
+  if (!name) return { effect: null, warnings: [] };
+
+  try {
+    return { effect: { friendId, tagId: await ensureTagByName(db, name) }, warnings: [] };
+  } catch (err) {
+    console.error('juku transition tag resolve error:', err);
+    return { effect: null, warnings: [FUNNEL_TAG_WARNING] };
+  }
+}
+
+/**
+ * 遷移バッチのコミット後にタグを完遂する。失敗しても 500 にしない — 遷移本体は
+ * コミット済みで、再試行は競合を招くだけ (完遂は pending + 自己修復が保証する)。
+ */
+async function completeTransitionTag(
+  db: D1Database,
+  effect: { friendId: string; tagId: string } | null,
+  tagPendingClaimed: boolean,
+  push: ImmediatePushContext,
+): Promise<string[]> {
+  if (!effect) return [];
+
+  try {
+    await attachFunnelTag(db, effect.friendId, effect.tagId, {
+      // バッチが先に pending を作るので、この区別をしないと常に
+      // existedBefore=true 判定になり、既存タグへの再遷移が pending を残す
+      claimed: { existedBefore: !tagPendingClaimed },
+      push,
+    });
+    return [];
+  } catch (err) {
+    console.error('juku transition tag attach error:', err);
+    return [FUNNEL_TAG_WARNING];
+  }
+}
+
+const FUNNEL_MILESTONE_WARNING =
+  '日次推移の記録が完了していません。次回の自動修復で補われます';
+
+async function submissionCreatedAtOf(
+  db: D1Database,
+  formSubmissionId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT created_at FROM form_submissions WHERE id = ?`)
+    .bind(formSubmissionId)
+    .first<{ created_at: string }>();
+  return row?.created_at ?? null;
+}
+
+/**
+ * 遡及紐づけ後の機械導出タグ + applied milestone (§5.3 / §6)。
+ *
+ * 再判定の結果が有効応募でなければ何もしない — 現行 link-friend は再判定に失敗
+ * しても紐づけ自体を成功扱いにするため、確認なしだと無効応募へタグが付く。
+ */
+async function recordLinkedApplicationFunnel(
+  c: Context<Env>,
+  application: JukuApplicationWithAnswers,
+): Promise<string[]> {
+  const friendId = application.friend_id;
+  if (!friendId || application.duplicate_kind !== null) return [];
+
+  const warnings: string[] = [];
+
+  try {
+    await attachJukuApplicationStageTags(c.env.DB, application, { push: pushContextOf(c) });
+  } catch (err) {
+    console.error('juku link-friend funnel tag error:', err);
+    warnings.push(FUNNEL_TAG_WARNING);
+  }
+
+  try {
+    // 提出日に遡って記録する (Phase 1 §4-4)
+    const submittedAt = await submissionCreatedAtOf(c.env.DB, application.form_submission_id);
+    if (submittedAt) {
+      await observeJukuMilestones(c.env.DB, application.line_account_id, [
+        {
+          cohort: application.cohort,
+          stage: 'applied',
+          subjectKey: friendId,
+          reachedAt: submittedAt,
+        },
+      ]);
+    }
+  } catch (err) {
+    console.error('juku link-friend milestone error:', err);
+    warnings.push(FUNNEL_MILESTONE_WARNING);
+  }
+
+  return warnings;
+}
+
+/**
+ * 診断結果が friend に解決されたときの `診断_受診済み` (§5.3)。
+ *
+ * 紐づけのコミット〜pending INSERT 間のクラッシュは現在状態から導出可能
+ * (紐づけ済みの結果が残る) なので、遷移タグのようなバッチ同梱は要らない —
+ * 自己修復が回収する。
+ */
+async function attachDiagnosisTag(c: Context<Env>, friendId: string | null): Promise<string[]> {
+  if (!friendId) return [];
+
+  try {
+    const tagId = await ensureTagByName(c.env.DB, DIAGNOSIS_TAG);
+    await attachFunnelTag(c.env.DB, friendId, tagId, { push: pushContextOf(c) });
+    return [];
+  } catch (err) {
+    console.error('juku diagnosis tag attach error:', err);
+    return [FUNNEL_TAG_WARNING];
+  }
+}
+
+/** 紐づけ解除で根拠を失った applied milestone を追随させる (§6 ③) */
+async function rederiveAppliedMilestone(
+  db: D1Database,
+  lineAccountId: string,
+  cohort: string,
+  friendId: string,
+): Promise<string[]> {
+  try {
+    await rederiveJukuMilestones(db, lineAccountId, [
+      { cohort, stage: 'applied', subjectKey: friendId },
+    ]);
+    return [];
+  } catch (err) {
+    console.error('juku unlink-friend milestone error:', err);
+    return [FUNNEL_MILESTONE_WARNING];
+  }
+}
+
 // GET /api/juku/transitions/:id — 許可遷移集合 (UI はこれを描画する)
 juku.get('/api/juku/transitions/:id', async (c) => {
   try {
@@ -374,7 +578,8 @@ juku.post('/api/juku/applications/:id/transition', async (c) => {
     }
 
     const staff = c.get('staff');
-    const { applied } = await applyJukuTransition(c.env.DB, {
+    const tagEffect = await resolveTransitionTagEffect(c.env.DB, application, toStatus);
+    const { applied, tagPendingClaimed } = await applyJukuTransition(c.env.DB, {
       id,
       expectedRev: body.expectedRev,
       toStatus,
@@ -400,6 +605,7 @@ juku.post('/api/juku/applications/:id/transition', async (c) => {
         admin: Boolean(body.adminTarget),
         classCode: body.classCode ?? null,
       }),
+      tagEffect: tagEffect.effect,
     });
 
     const latest = (await getJukuApplicationWithAnswers(c.env.DB, id))!;
@@ -416,7 +622,17 @@ juku.post('/api/juku/applications/:id/transition', async (c) => {
       );
     }
 
-    return c.json({ success: true, data: serializeApplicationState(latest) });
+    const warnings = [
+      ...tagEffect.warnings,
+      ...(await completeTransitionTag(
+        c.env.DB,
+        tagEffect.effect,
+        tagPendingClaimed,
+        pushContextOf(c),
+      )),
+    ];
+
+    return c.json({ success: true, data: serializeApplicationState(latest), warnings });
   } catch (err) {
     console.error('POST /api/juku/applications/:id/transition error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
@@ -1259,9 +1475,13 @@ juku.post('/api/juku/applications/bulk-transition', async (c) => {
 
     // ② 実行。楽観競合が出た時点で停止し、適用済み・未適用の内訳を返す
     const actor = actorOf(c);
+    const push = pushContextOf(c);
     const applied: string[] = [];
+    // 途中 409 停止時は適用済み分だけタグが付く (未適用分は状態も変わっていない)
+    const warnings: string[] = [];
     for (let i = 0; i < loaded.length; i++) {
       const { target, application, to } = loaded[i];
+      const tagEffect = await resolveTransitionTagEffect(c.env.DB, application, to);
       const result = await applyJukuTransition(c.env.DB, {
         id: target.id,
         expectedRev: target.expectedRev,
@@ -1275,6 +1495,7 @@ juku.post('/api/juku/applications/bulk-transition', async (c) => {
         actorStaffId: actor.actorStaffId,
         actorName: actor.actorName,
         detail: JSON.stringify({ from: application.status, to, bulk: true }),
+        tagEffect: tagEffect.effect,
       });
       if (!result.applied) {
         return c.json(
@@ -1287,14 +1508,30 @@ juku.post('/api/juku/applications/bulk-transition', async (c) => {
               conflicted: target.id,
               remaining: loaded.slice(i + 1).map((l) => l.target.id),
             },
+            warnings,
           },
           409,
         );
       }
       applied.push(target.id);
+      // タグ解決の warning も CAS 成否確認後にまとめて足す — 先に積むと、この
+      // 対象が競合 (409) で未適用に終わった回でも warnings に紛れ込んでしまう
+      warnings.push(
+        ...tagEffect.warnings,
+        ...(await completeTransitionTag(
+          c.env.DB,
+          tagEffect.effect,
+          result.tagPendingClaimed,
+          push,
+        )),
+      );
     }
 
-    return c.json({ success: true, data: { applied, conflicted: null, remaining: [] } });
+    return c.json({
+      success: true,
+      data: { applied, conflicted: null, remaining: [] },
+      warnings,
+    });
   } catch (err) {
     console.error('POST /api/juku/applications/bulk-transition error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
@@ -1548,10 +1785,15 @@ juku.post('/api/juku/applications/:id/link-friend', requireRole('owner', 'admin'
     }
 
     const reconciled = (await getJukuApplicationWithAnswers(c.env.DB, id))!;
+    // 再判定が済んでいない応募には遡及付与しない (自己修復が計算分類で拾う)
+    const funnelWarnings = reconcileFailed
+      ? []
+      : await recordLinkedApplicationFunnel(c, reconciled);
+
     return c.json({
       success: true,
       data: serializeApplicationState(reconciled),
-      warnings: reconcileFailed ? [RECONCILE_WARNING] : [],
+      warnings: [...(reconcileFailed ? [RECONCILE_WARNING] : []), ...funnelWarnings],
     });
   } catch (err) {
     console.error('POST /api/juku/applications/:id/link-friend error:', err);
@@ -1609,10 +1851,27 @@ juku.post('/api/juku/applications/:id/unlink-friend', requireRole('owner', 'admi
     }
 
     const reconciled = (await getJukuApplicationWithAnswers(c.env.DB, id))!;
+    // 旧 friend の applied milestone を再導出する。再紐づけなしの解除で根拠を
+    // 失えば削除され、他の応募が残っていれば最早値へ縮む。
+    //
+    // 再構成が失敗したときは**走らせない**: 古い重複マークのまま再計算すると、
+    // 誤った応募の提出日時を書いてしまう。その値は「現在紐づく応募の提出日時集合」
+    // に含まれるため自己修復の帰属チェックでも直らない。触らずに残せば、解除済み
+    // 応募由来の reached_at は集合に無いので次の tick が正しく再導出する
+    const milestoneWarnings =
+      previousFriendId && !reconcileFailed
+        ? await rederiveAppliedMilestone(
+            c.env.DB,
+            reconciled.line_account_id,
+            reconciled.cohort,
+            previousFriendId,
+          )
+        : [];
+
     return c.json({
       success: true,
       data: serializeApplicationState(reconciled),
-      warnings: reconcileFailed ? [RECONCILE_WARNING] : [],
+      warnings: [...(reconcileFailed ? [RECONCILE_WARNING] : []), ...milestoneWarnings],
     });
   } catch (err) {
     console.error('POST /api/juku/applications/:id/unlink-friend error:', err);
@@ -1805,8 +2064,15 @@ juku.get('/api/juku/integrity', async (c) => {
   try {
     const url = new URL(c.req.url);
     const { cohort } = await resolveCohort(c.env.DB, url.searchParams.get('cohort'));
+    // 説明会セクションは resolveCohort に依存させない (§10) — 説明会の同期設定しか
+    // 無い期でも integrity が見えること。cohort フィルタも掛けない: 期未割り当て・
+    // 期移動の行こそ人が見る必要がある
+    const seminar = await listSeminarIntegrityRows(c.env.DB);
     if (!cohort) {
-      return c.json({ success: true, data: { cohort: '', applications: [], orphans: [] } });
+      return c.json({
+        success: true,
+        data: { cohort: '', applications: [], orphans: [], seminar },
+      });
     }
 
     // サマリーバーのバッジと同じ述語・同じ母集団で数える。SQL 側に規則を二重に
@@ -1845,10 +2111,712 @@ juku.get('/api/juku/integrity', async (c) => {
           applicantName: answerText(parseAnswers(row.data), 'applicant_name'),
           createdAt: row.created_at,
         })),
+        seminar,
       },
     });
   } catch (err) {
     console.error('GET /api/juku/integrity error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// ─── 説明会 integrity (§10) ──────────────────────────────────────────────────
+
+interface SeminarIntegrityRow {
+  id: string;
+  line_account_id: string;
+  external_id: string;
+  line_user_id: string;
+  friend_id: string | null;
+  cohort: string | null;
+  session_id: string;
+  session_date: string;
+  integrity_error: string;
+  synced_at: string;
+}
+
+/**
+ * `integrity_error` を持つ説明会ミラー行。OA で絞らない — 同期設定を移した後に
+ * 取り残された行が見えなくなるのを防ぐ (件数はダッシュボード health と同じ述語)。
+ *
+ * `rawError` は**保存済みの生文字列をそのまま**返す: 解消 API の CAS
+ * (`integrity_error = ?`) に使うので、解析済み events から組み直すと
+ * キー順・空白の差で必ず 409 になる。
+ */
+async function listSeminarIntegrityRows(db: D1Database): Promise<
+  Array<{
+    id: string;
+    lineAccountId: string;
+    externalId: string;
+    lineUserId: string;
+    friendId: string | null;
+    cohort: string | null;
+    sessionId: string;
+    sessionDate: string;
+    events: JukuSeminarIntegrityEvent[];
+    rawError: string;
+    syncedAt: string;
+  }>
+> {
+  const rows = await db
+    .prepare(
+      `SELECT id, line_account_id, external_id, line_user_id, friend_id, cohort,
+              session_id, session_date, integrity_error, synced_at
+         FROM juku_seminar_registrations
+        WHERE integrity_error IS NOT NULL
+        ORDER BY synced_at DESC, id ASC`,
+    )
+    .all<SeminarIntegrityRow>();
+
+  return rows.results.map((row) => ({
+    id: row.id,
+    lineAccountId: row.line_account_id,
+    externalId: row.external_id,
+    lineUserId: row.line_user_id,
+    friendId: row.friend_id,
+    cohort: row.cohort,
+    sessionId: row.session_id,
+    sessionDate: row.session_date,
+    events: parseSeminarIntegrityEvents(row.integrity_error),
+    rawError: row.integrity_error,
+    syncedAt: row.synced_at,
+  }));
+}
+
+/**
+ * 「確認済み」マーク (§10 / 判断 #11)。監査ログは持たず、タグにも触らない —
+ * 人が判断して手で直す前提のマークで、同期が新しい事象を検知すれば再記録される。
+ */
+juku.post(
+  '/api/juku/integrity/seminar/:id/resolve',
+  requireRole('owner', 'admin'),
+  async (c) => {
+    try {
+      const id = c.req.param('id')!;
+      const body = await c.req.json<{ expectedError?: string }>();
+      const expectedError = body.expectedError;
+      if (typeof expectedError !== 'string' || expectedError === '') {
+        return c.json(
+          { success: false, error: 'expectedError には一覧の rawError をそのまま指定してください' },
+          400,
+        );
+      }
+
+      const row = await getJukuSeminarRegistrationById(c.env.DB, id);
+      if (!row) {
+        return c.json({ success: false, error: 'Registration not found' }, 404);
+      }
+
+      // 帰属訂正 3 事象を含む行だけ、§4 手順 8 と同じ target 生成規則で再導出する
+      // (クラッシュで再導出前のまま人が解消した場合の取り残し防止。冪等なので
+      //  通常は no-op)。attended_regression だけの行では再導出しない —
+      // 状態変化に再導出をかけると維持すべき参加 milestone を消してしまう
+      const targets = seminarRederiveTargets(row);
+      if (targets.length > 0) {
+        try {
+          await rederiveJukuMilestones(c.env.DB, row.line_account_id, targets);
+        } catch (err) {
+          // 再導出前に integrity_error を消すと、移送元を直す契機が永久に失われる。
+          // マークは残したまま失敗させ、人にもう一度実行させる
+          console.error('POST /api/juku/integrity/seminar/:id/resolve rederive error:', err);
+          return c.json(
+            {
+              success: false,
+              error:
+                '日次推移の再導出に失敗したため解消しませんでした。時間をおいて再実行してください',
+            },
+            500,
+          );
+        }
+      }
+
+      const { applied } = await clearJukuSeminarIntegrityError(c.env.DB, id, expectedError);
+      if (!applied) {
+        // 表示後に同期が追記した未確認イベントを消さないための CAS。最新を返して
+        // 画面に再確認させる
+        const latest = await getJukuSeminarRegistrationById(c.env.DB, id);
+        return c.json(
+          {
+            success: false,
+            error: '表示後に新しい不整合が記録されました。内容を確認してから解消してください',
+            data: {
+              rawError: latest?.integrity_error ?? null,
+              events: parseSeminarIntegrityEvents(latest?.integrity_error ?? null),
+            },
+          },
+          409,
+        );
+      }
+
+      return c.json({ success: true, data: { id } });
+    } catch (err) {
+      console.error('POST /api/juku/integrity/seminar/:id/resolve error:', err);
+      return c.json({ success: false, error: 'Internal server error' }, 500);
+    }
+  },
+);
+
+// ─── 説明会同期設定 (§2.3) ───────────────────────────────────────────────────
+
+/**
+ * 期設定と取り込み先 OA の保存。
+ *
+ * 「1 取り込み元 = 1 OA」は**書き込み自体で原子化する** — SELECT で他 OA の有無を
+ * 見てから保存する 2 手だと、並行 PUT が両方成功し得る。同一 OA の更新は
+ * ガードに掛からない (`line_account_id != ?`)。
+ *
+ * `cohorts: []` は許容する (同期は続くが全行 cohort=NULL になり警告帯で可視化 —
+ * 実質の無効化)。
+ */
+juku.put('/api/juku/seminar-sync-config', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const body = await c.req.json<{
+      lineAccountId?: string;
+      cohorts?: Array<{ cohort?: string; from?: string; to?: string }>;
+    }>();
+
+    const lineAccountId = body.lineAccountId?.trim();
+    if (!lineAccountId) {
+      return c.json({ success: false, error: 'lineAccountId は必須です' }, 400);
+    }
+    if (!Array.isArray(body.cohorts)) {
+      return c.json({ success: false, error: 'cohorts は配列で指定してください' }, 400);
+    }
+
+    const windows: JukuSeminarCohortWindow[] = [];
+    for (const entry of body.cohorts) {
+      const cohort = entry?.cohort?.trim();
+      if (!cohort) {
+        return c.json({ success: false, error: '期のコード (cohort) は必須です' }, 400);
+      }
+      // JST オフセット付き ISO のみ。naive 文字列を許すと帰属の境界判定が
+      // 実行環境のタイムゾーンで割れる
+      const from = normalizeJstTimestamp(entry?.from);
+      const to = normalizeJstTimestamp(entry?.to);
+      if (!from || !to) {
+        return c.json(
+          {
+            success: false,
+            error: `期 ${cohort} の from / to は JST のオフセット付き ISO 8601 (例 2026-08-01T00:00:00.000+09:00) で指定してください`,
+          },
+          400,
+        );
+      }
+      if (Date.parse(from) >= Date.parse(to)) {
+        return c.json(
+          { success: false, error: `期 ${cohort} の from は to より前でなければなりません` },
+          400,
+        );
+      }
+      windows.push({ cohort, from, to });
+    }
+
+    for (let i = 0; i < windows.length; i++) {
+      for (let j = i + 1; j < windows.length; j++) {
+        const a = windows[i];
+        const b = windows[j];
+        if (a.cohort === b.cohort) {
+          return c.json({ success: false, error: `期 ${a.cohort} が重複しています` }, 400);
+        }
+        // 半開区間 [from, to) の重複。重複を許すと帰属が一意に決まらない
+        if (Date.parse(a.from) < Date.parse(b.to) && Date.parse(b.from) < Date.parse(a.to)) {
+          return c.json(
+            {
+              success: false,
+              error: `期 ${a.cohort} と ${b.cohort} の期間が重複しています`,
+            },
+            400,
+          );
+        }
+      }
+    }
+
+    const account = await getLineAccountById(c.env.DB, lineAccountId);
+    if (!account) {
+      return c.json({ success: false, error: 'LINE account not found' }, 404);
+    }
+
+    const value = JSON.stringify({ cohorts: windows } satisfies JukuSeminarSyncConfig);
+    const { applied } = await saveJukuSeminarSyncConfig(c.env.DB, {
+      lineAccountId,
+      value,
+      now: toJstString(new Date()),
+    });
+
+    if (!applied) {
+      return c.json(
+        {
+          success: false,
+          error:
+            '別の LINE 公式アカウントに説明会同期の設定があります (1 つの取り込み元は 1 アカウントに対応します)',
+        },
+        409,
+      );
+    }
+
+    return c.json({ success: true, data: { lineAccountId, cohorts: windows } });
+  } catch (err) {
+    console.error('PUT /api/juku/seminar-sync-config error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// ─── 集客ダッシュボード (§7) ─────────────────────────────────────────────────
+
+/** 日次の表示範囲。JST 日付の半開区間 [from, to) */
+export interface JukuDashboardDailyWindow {
+  from: string;
+  to: string;
+}
+
+/** 期設定も milestone も無い期の既定の軸 (判断 #16 — ゼロ状態でも日付軸が要る) */
+const DASHBOARD_FALLBACK_DAYS = 28;
+
+/** 軸の上限。取り込み元の異常な日付で数百本の目盛りを描かないための安全弁 */
+const DASHBOARD_MAX_DAYS = 400;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function addJstDays(day: string, days: number): string {
+  return toJstString(new Date(Date.parse(`${day}T00:00:00.000+09:00`) + days * DAY_MS)).slice(0, 10);
+}
+
+function daySpan(from: string, to: string): number {
+  return Math.round(
+    (Date.parse(`${to}T00:00:00.000+09:00`) - Date.parse(`${from}T00:00:00.000+09:00`)) / DAY_MS,
+  );
+}
+
+/**
+ * 日次の表示範囲 (§7)。
+ *
+ * 下限 = min(期 from, 最小 reached_on) / 上限 = min(今日 + 1, max(期 to, 最大 reached_on + 1 日))。
+ * 申込日は期 from (セッション基準) より前に遡り、参加・応募は期 to 以後にも起き得るので
+ * **両端とも自動拡張する** — 固定 [from, to) で切ると正当な件数と total が欠落する。
+ * 期設定が無い期 (応募側のみ) は [最小 reached_on, 今日 + 1) にフォールバックし、
+ * どちらも無ければ直近 28 日 (判断 #16)。
+ */
+export function jukuDashboardDailyWindow(input: {
+  cohortFrom: string | null;
+  cohortTo: string | null;
+  minReachedOn: string | null;
+  maxReachedOn: string | null;
+  today: string;
+}): JukuDashboardDailyWindow {
+  const tomorrow = addJstDays(input.today, 1);
+  const fallback = {
+    from: addJstDays(input.today, -(DASHBOARD_FALLBACK_DAYS - 1)),
+    to: tomorrow,
+  };
+  const clampSpan = (window: JukuDashboardDailyWindow): JukuDashboardDailyWindow =>
+    // 異常に古い reached_on が来ても目盛りが暴発しないよう直近側を残して切る
+    daySpan(window.from, window.to) > DASHBOARD_MAX_DAYS
+      ? { from: addJstDays(window.to, -DASHBOARD_MAX_DAYS), to: window.to }
+      : window;
+
+  // 期の from / to は JST オフセット付き ISO (normalizeJstTimestamp 済み) なので
+  // 先頭 10 文字がそのまま JST 日付になる
+  const cohortFrom = input.cohortFrom?.slice(0, 10) ?? null;
+  const cohortTo = input.cohortTo?.slice(0, 10) ?? null;
+
+  // 期設定が無い期 (応募側のみ) は [最小 reached_on, 今日 + 1)。上限を
+  // 「最大 reached_on + 1 日」で閉じない — 期の終わりが分からない期では、
+  // 軸が最後の到達日で止まって以後の推移 (0 の連続) が見えなくなる
+  if (!cohortFrom || !cohortTo) {
+    // 未来日の reached_on (取り込み元の異常値) では from > to になって軸が空になる。
+    // 期設定ありの分岐と同じく判断 #16 の既定に倒す
+    if (!input.minReachedOn || input.minReachedOn >= tomorrow) return fallback;
+    return clampSpan({ from: input.minReachedOn, to: tomorrow });
+  }
+
+  const from = [cohortFrom, input.minReachedOn ?? cohortFrom].reduce((a, b) => (a <= b ? a : b));
+  const upper = [cohortTo, input.maxReachedOn ? addJstDays(input.maxReachedOn, 1) : cohortTo].reduce(
+    (a, b) => (a >= b ? a : b),
+  );
+  const to = [upper, tomorrow].reduce((a, b) => (a <= b ? a : b));
+
+  // 開始前の期 (from が未来) など範囲が反転する組み合わせでは軸が消える。
+  // 判断 #16 と同じ既定に倒して、参考系列だけでも描けるようにする
+  if (to <= from) return fallback;
+  return clampSpan({ from, to });
+}
+
+/** 半開区間の全日付。ゼロ件日を 0 で埋めるために日付を欠かさない */
+export function enumerateJstDays(window: JukuDashboardDailyWindow): string[] {
+  const days: string[] = [];
+  for (let day = window.from; day < window.to; day = addJstDays(day, 1)) days.push(day);
+  return days;
+}
+
+export interface JukuDashboardScope {
+  cohort: string;
+  cohorts: string[];
+  /** 指定された期が和集合に無い (呼び出し側が 400 にする) */
+  requestedUnknown: boolean;
+  settings: JukuFormSettingsRow[];
+  /** 同期設定を持つ OA。未設定・破損・複数設定では null */
+  syncAccountId: string | null;
+  syncCohorts: JukuSeminarCohortWindow[];
+  configured: boolean;
+  configBroken: boolean;
+}
+
+/**
+ * 期の一覧は応募側 (`juku_form_settings`) と説明会側 (同期設定) の**和集合** (判断 #14)。
+ * `resolveCohort` は変更しない — 共通化すると既存の選考画面の既定 cohort が
+ * 「説明会側にしか無い期」へ変わり得る (既存挙動の回帰境界)。
+ */
+export async function resolveDashboardCohorts(
+  db: D1Database,
+  requested: string | null,
+): Promise<JukuDashboardScope> {
+  const [settings, configRows] = await Promise.all([
+    getJukuFormSettingsList(db),
+    listJukuSeminarSyncConfigRows(db),
+  ]);
+
+  // 「1 取り込み元 = 1 OA」が契約なので、複数 OA に設定があるのは設定異常。
+  // どれも正としない = parse 失敗と同じ configBroken として画面に出す
+  // (同期側も同じ状態を失敗として扱う)
+  const single = configRows.length === 1 ? configRows[0] : null;
+  const config = single ? parseJukuSeminarSyncConfig(single.value) : null;
+  const configured = configRows.length > 0;
+
+  const cohorts = [
+    ...new Set([
+      ...settings.map((row) => row.cohort),
+      ...(config?.cohorts ?? []).map((window) => window.cohort),
+    ]),
+  ].sort((a, b) => b.localeCompare(a));
+
+  const trimmed = requested?.trim() ?? '';
+  const requestedUnknown = trimmed !== '' && !cohorts.includes(trimmed);
+
+  return {
+    cohort: trimmed !== '' && !requestedUnknown ? trimmed : (cohorts[0] ?? ''),
+    cohorts,
+    requestedUnknown,
+    settings,
+    syncAccountId: config && single ? single.lineAccountId : null,
+    syncCohorts: config?.cohorts ?? [],
+    configured,
+    configBroken: configured && config === null,
+  };
+}
+
+/** ゼロ分母は null (0% と区別 — Phase 1 §4-2)。分子が null (突合停止) でも null */
+function conversionRate(numerator: number | null, denominator: number | null): number | null {
+  if (numerator === null || denominator === null || denominator === 0) return null;
+  return numerator / denominator;
+}
+
+const ACCEPTED_STATUSES = ['accepted', 'confirmed', 'promoted'] as const;
+
+/**
+ * ダッシュボードの集計 (§7)。集計はすべてサーバー側 (Phase 1 §6-3 の契約)。
+ * staff はここで 403 になる (画面側の出し分けは便宜で、認可の正はサーバー)。
+ */
+juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const url = new URL(c.req.url);
+    const scope = await resolveDashboardCohorts(c.env.DB, url.searchParams.get('cohort'));
+    if (scope.requestedUnknown) {
+      return c.json({ success: false, error: '指定された期が見つかりません' }, 400);
+    }
+    const cohort = scope.cohort;
+    const cohortSettings = scope.settings.filter((row) => row.cohort === cohort);
+    const rounds = [...new Set(cohortSettings.map((row) => row.round))].sort((a, b) => a - b);
+
+    // 選考ボードが URL に書く `round=all` は「絞り込みなし」。画面間で URL を
+    // そのまま引き継げるように 400 にしない
+    const roundParam = (url.searchParams.get('round') ?? '').trim();
+    const round = roundParam === '' || roundParam === 'all' ? null : Number(roundParam);
+    if (round !== null && (!Number.isInteger(round) || !rounds.includes(round))) {
+      return c.json(
+        { success: false, error: 'round はこの期の募集ラウンドで指定してください' },
+        400,
+      );
+    }
+
+    const nowJst = toJstString(new Date());
+    const today = nowJst.slice(0, 10);
+
+    // ── OA スコープの検証 (§7) ──
+    // 応募側 OA。**round 指定でも cohort 全体で判定する** (§14-2 Z-3 の推奨修正 —
+    // 空席が cohort 全体の契約なので、別 round の別 OA が混ざったまま数字を出さない)
+    const applicationAccounts = [...new Set(cohortSettings.map((row) => row.line_account_id))];
+    const multiAccountCohort = applicationAccounts.length > 1;
+    const applicationAccountId = multiAccountCohort ? null : (applicationAccounts[0] ?? null);
+
+    // 説明会側 OA。設定キーが無い状態 (OA 移管の途中 — §2.3) でも当該期の行から
+    // 決める。`configured` とは別に扱う — 設定が無いこととデータが無いことは違う
+    let seminarAccountId = scope.syncAccountId;
+    if (!seminarAccountId && cohort) {
+      const accounts = await listJukuSeminarCohortAccounts(c.env.DB, cohort);
+      seminarAccountId = accounts.length === 1 ? accounts[0] : null;
+    }
+    const accountMismatch = Boolean(
+      seminarAccountId && applicationAccountId && seminarAccountId !== applicationAccountId,
+    );
+
+    // 突合 (KPI 5 / 9 とバーの応募段以降) の前提は「説明会側 OA が確定していて、
+    // 応募側 OA と一致する」こと。**説明会側が未確定なら算出しない** —
+    // 0 を返すと「参加者ゼロ」と区別できず、転換率が 0.0% として出て
+    // 「対象がいて全員が通過しなかった」の誤読になる (Phase 1 §4-2 のゼロ分母規則)
+    const overlapBlocked = multiAccountCohort || accountMismatch || seminarAccountId === null;
+
+    // 応募系は複数 OA 混在で母集団が定まらないので算出しない (§7)。
+    // 認可・friend 解決が OA 単位である以上、複数 OA の応募を 1 本の数字に
+    // 混ぜる正しい方法は存在しない
+    const countApplications = async (
+      statuses?: readonly string[],
+    ): Promise<JukuDashboardPersonCount | null> => {
+      if (multiAccountCohort) return null;
+      if (!cohort) return { friends: 0, unlinked: 0 };
+      return countJukuApplicationPersons(c.env.DB, { cohort, round, statuses });
+    };
+
+    // milestone は OA ごとに持つ。説明会側と応募側が別 OA でも日次は両方から集める
+    // (突合と違い、段ごとに主体キーが分かれているので取り違えは起きない)
+    const milestoneAccounts = [
+      ...new Set(
+        [seminarAccountId, applicationAccountId].filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    // 導線 URL 用のタグ名。id の解決は**作らずに引く**だけ (§7「タグ未作成なら null」) —
+    // 閲覧しただけで期ごとのタグが生えるとタグ一覧が汚れる
+    const tagNames = cohort ? seminarTagNames(cohort) : null;
+
+    // ここまでで参照する OA が確定するので、残りの集計は 1 波でまとめて投げる
+    // (直列にすると D1 の往復がそのまま画面の待ち時間になる)
+    const [
+      seminarRows,
+      kpi,
+      sessions,
+      applicantsTotal,
+      acceptedNow,
+      confirmedNow,
+      waitlisted,
+      overlap,
+      tagIds,
+      bounds,
+      syncStatusRaw,
+      healthCounts,
+      openSeats,
+    ] = await Promise.all([
+      seminarAccountId && cohort
+        ? countJukuSeminarRows(c.env.DB, { lineAccountId: seminarAccountId, cohort })
+        : Promise.resolve(0),
+      seminarAccountId && cohort
+        ? aggregateJukuSeminarKpi(c.env.DB, {
+            lineAccountId: seminarAccountId,
+            cohort,
+            now: nowJst,
+          })
+        : Promise.resolve(emptyJukuSeminarKpi()),
+      seminarAccountId && cohort
+        ? listJukuSeminarSessionStats(c.env.DB, { lineAccountId: seminarAccountId, cohort })
+        : Promise.resolve([]),
+      countApplications(),
+      countApplications(ACCEPTED_STATUSES),
+      countApplications(['confirmed']),
+      countApplications(['waitlisted']),
+      !overlapBlocked && seminarAccountId && cohort
+        ? countJukuSeminarApplicationOverlap(c.env.DB, {
+            lineAccountId: seminarAccountId,
+            cohort,
+            round,
+          })
+        : Promise.resolve(null),
+      tagNames
+        ? getTagIdsByNames(c.env.DB, Object.values(tagNames))
+        : Promise.resolve(new Map<string, string>()),
+      cohort && milestoneAccounts.length > 0
+        ? getJukuMilestoneDateBounds(c.env.DB, { lineAccountIds: milestoneAccounts, cohort })
+        : Promise.resolve({ min: null, max: null }),
+      seminarAccountId
+        ? getAccountSetting(c.env.DB, seminarAccountId, JUKU_SEMINAR_SYNC_STATUS_KEY)
+        : Promise.resolve(null),
+      // 期未割り当ては実効 OA で絞る / integrity は integrity 一覧と同じ全件
+      countJukuSeminarHealth(c.env.DB, { lineAccountId: seminarAccountId }),
+      cohort ? countJukuOpenSeats(c.env.DB, cohort) : Promise.resolve(0),
+    ]);
+
+    const seminarLinked = seminarRows > 0;
+    const status = parseJukuSeminarSyncStatus(syncStatusRaw);
+
+    /** 突合停止時は null。説明会側が確定していて参加者が居ないだけなら 0 */
+    const overlapCount = (value: number | undefined): number | null =>
+      overlapBlocked ? null : (value ?? 0);
+
+    const appliedCount = overlapCount(overlap?.applied);
+    const acceptedCount = overlapCount(overlap?.accepted);
+    const confirmedCount = overlapCount(overlap?.confirmed);
+
+    // バーは「開催済みの申込者を起点にした一本の流れ」。各段の転換率の分母は
+    // 必ず直前段の人数と一致する (Phase 1 §6-1 1)
+    const stages: JukuDashboardFunnelStage[] = [
+      {
+        key: 'seminar_registered_held',
+        count: kpi.registeredHeld,
+        rate: null,
+        unresolvedFriends: kpi.registeredHeldUnresolved,
+      },
+      {
+        key: 'seminar_attended',
+        count: kpi.attended,
+        rate: conversionRate(kpi.attended, kpi.registeredHeld),
+        unresolvedFriends: kpi.attendedUnresolved,
+      },
+      {
+        key: 'applied',
+        count: appliedCount,
+        rate: conversionRate(appliedCount, kpi.attended),
+        unresolvedFriends: 0,
+      },
+      {
+        key: 'accepted',
+        count: acceptedCount,
+        rate: conversionRate(acceptedCount, appliedCount),
+        unresolvedFriends: 0,
+      },
+      {
+        key: 'confirmed',
+        count: confirmedCount,
+        rate: conversionRate(confirmedCount, acceptedCount),
+        unresolvedFriends: 0,
+      },
+    ];
+
+    // ── 日次推移 ──
+    const cohortWindow = scope.syncCohorts.find((window) => window.cohort === cohort) ?? null;
+    // round は日次に適用しない (milestone は round を持たない — 判断 #10)
+    const dailyWindow = jukuDashboardDailyWindow({
+      cohortFrom: cohortWindow?.from ?? null,
+      cohortTo: cohortWindow?.to ?? null,
+      minReachedOn: bounds.min,
+      maxReachedOn: bounds.max,
+      today,
+    });
+    const days = enumerateJstDays(dailyWindow);
+
+    // 友だち追加は塾ファネルへの帰属を判定できない**参考系列** (OA 全体)。
+    // ダッシュボードの主 OA (応募側 → 無ければ説明会側) を見る
+    const friendAddAccountId = applicationAccountId ?? seminarAccountId;
+    const [milestoneRows, friendAdds] = await Promise.all([
+      cohort
+        ? Promise.all(
+            milestoneAccounts.map((accountId) =>
+              aggregateJukuDailySeries(c.env.DB, accountId, cohort, dailyWindow),
+            ),
+          )
+        : Promise.resolve([]),
+      friendAddAccountId
+        ? aggregateJukuFriendAddDaily(c.env.DB, {
+            lineAccountId: friendAddAccountId,
+            from: dailyWindow.from,
+            to: dailyWindow.to,
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const milestoneDaily = new Map<string, Map<string, number>>();
+    for (const rows of milestoneRows) {
+      for (const row of rows) {
+        const byDay = milestoneDaily.get(row.stage) ?? new Map<string, number>();
+        byDay.set(row.reached_on, (byDay.get(row.reached_on) ?? 0) + row.count);
+        milestoneDaily.set(row.stage, byDay);
+      }
+    }
+
+    const seriesOf = (
+      key: JukuDashboardDailySeries['key'],
+      byDay: Map<string, number>,
+    ): JukuDashboardDailySeries => {
+      const counts = days.map((day) => byDay.get(day) ?? 0);
+      return { key, counts, total: counts.reduce((sum, count) => sum + count, 0) };
+    };
+
+    const dailySeries: JukuDashboardDailySeries[] = [
+      seriesOf('seminar_registered', milestoneDaily.get('seminar_registered') ?? new Map()),
+      seriesOf('seminar_attended', milestoneDaily.get('seminar_attended') ?? new Map()),
+    ];
+    // 複数 OA 混在では応募系の母集団が定まらない。0 の系列を描くと「設定異常で
+    // 出せない」が「実測 0」に見えるので、**系列ごと落とす** (カードの null と同じ扱い)
+    if (!multiAccountCohort) {
+      dailySeries.push(seriesOf('applied', milestoneDaily.get('applied') ?? new Map()));
+    }
+    dailySeries.push(
+      seriesOf('friend_add', new Map(friendAdds.map((row) => [row.day, row.count]))),
+    );
+
+    const response: JukuDashboardResponse = {
+      cohort: cohort || null,
+      cohorts: scope.cohorts,
+      round,
+      rounds,
+      seminarLinked,
+      seminarAccountId,
+      funnel: {
+        stages,
+        // KPI 3' は 1 − 1' の恒等式 (Phase 1 §4-1)。別述語で数えると混在時に食い違う
+        notYetHeld: kpi.registered - kpi.registeredHeld,
+      },
+      seminarTagIds: {
+        applied: (tagNames && tagIds.get(tagNames.applied)) || null,
+        attended: (tagNames && tagIds.get(tagNames.attended)) || null,
+        notAttended: (tagNames && tagIds.get(tagNames.notAttended)) || null,
+        cancelled: (tagNames && tagIds.get(tagNames.cancelled)) || null,
+      },
+      daily: { days, series: dailySeries },
+      cards: {
+        applicantsTotal,
+        acceptedNow,
+        confirmedNow,
+        waitlisted,
+        // KPI 9 は分母が応募者全体 (KPI 5 とは分母が違う別指標 — Phase 1 §4-1)。
+        // **未紐づけ M 件も分母に含む** — 分子に算入できないだけで応募者ではあるので
+        // (Phase 1 §4-2「未紐づけ M 件は転換率の分子に含まれない」)、除くと上振れする
+        seminarShare: conversionRate(
+          appliedCount,
+          applicantsTotal ? applicantsTotal.friends + applicantsTotal.unlinked : null,
+        ),
+        neverAttended: kpi.neverAttended,
+        // 定員・配席は cohort 全体の契約なので round を適用しない
+        openSeats,
+      },
+      // ゼロ状態ではセッション表を出さない (Phase 1 §6-1 のゼロ状態)
+      sessions: seminarLinked
+        ? sessions.map((session) => ({
+            sessionId: session.sessionId,
+            sessionDate: session.sessionDate,
+            registeredOnly: session.registeredOnly,
+            attended: session.attended,
+            cancelled: session.cancelled,
+            // 分母はそのセッションの申込者 (参加 + 申込のみ)。ゼロ分母は「—」
+            attendanceRate: conversionRate(
+              session.attended,
+              session.attended + session.registeredOnly,
+            ),
+          }))
+        : [],
+      health: {
+        lastSuccessAt: status.lastSuccessAt ?? null,
+        lastErrorAt: status.lastErrorAt ?? null,
+        lastError: status.lastError ?? null,
+        unassignedCount: healthCounts.unassigned,
+        integrityCount: healthCounts.integrity,
+        configured: scope.configured,
+        configBroken: scope.configBroken,
+        accountMismatch,
+        multiAccountCohort,
+      },
+      syncConfig: { lineAccountId: scope.syncAccountId, cohorts: scope.syncCohorts },
+    };
+
+    return c.json({ success: true, data: response });
+  } catch (err) {
+    console.error('GET /api/juku/dashboard error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
@@ -2156,6 +3124,11 @@ juku.post('/api/juku/diagnosis/:id/link', requireRole('owner', 'admin'), async (
     }
 
     const latest = await getJukuDiagnosisById(c.env.DB, id);
+    // タグは紐づけ成功後に再読込した friend_id へ付ける — 読み取り (line 2329) と
+    // このコミットの間に紐づけ解除・付け替えが割り込むと、事前に読んだ
+    // application.friend_id は別人 (または null) を指し得る
+    const refreshed = await getJukuApplicationById(c.env.DB, applicationId);
+    const warnings = await attachDiagnosisTag(c, refreshed?.friend_id ?? null);
     return c.json({
       success: true,
       data: {
@@ -2163,6 +3136,7 @@ juku.post('/api/juku/diagnosis/:id/link', requireRole('owner', 'admin'), async (
         /** 既存の最新診断を過去受診へ降格した (差し替え) */
         replaced: supersededCount > 0,
       },
+      warnings,
     });
   } catch (err) {
     console.error('POST /api/juku/diagnosis/:id/link error:', err);

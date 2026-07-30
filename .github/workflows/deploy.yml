@@ -31,6 +31,7 @@ jobs:
       - run: pnpm --filter @line-crm/shared --filter @line-crm/line-sdk --filter @line-crm/db --filter @line-harness/update-engine build
       - run: pnpm --filter worker typecheck
       - run: pnpm --filter worker test
+      - run: pnpm --filter @line-crm/db test
       - run: pnpm test:webhook-relay
 
   deploy-worker:
@@ -140,6 +141,9 @@ jobs:
           LSTEP_WEBHOOK_URL: ${{ secrets.LSTEP_WEBHOOK_URL }}
           LINE_HARNESS_WEBHOOK_URL: ${{ secrets.LINE_HARNESS_WEBHOOK_URL }}
           MAGITAKU_WEBHOOK_URL: ${{ secrets.MAGITAKU_WEBHOOK_URL }}
+          # maginavi 本番公開まで GitHub Secrets 未登録で運用する
+          # (sync-secrets.sh が未設定をスキップし、relay も転送先に入れない)
+          MAGINAVI_WEBHOOK_URL: ${{ secrets.MAGINAVI_WEBHOOK_URL }}
         run: ./sync-secrets.sh
       - run: npx wrangler deploy
         working-directory: apps/webhook-relay
@@ -152,4 +156,7 @@ jobs:
           LSTEP_WEBHOOK_URL: ${{ secrets.LSTEP_WEBHOOK_URL }}
           LINE_HARNESS_WEBHOOK_URL: ${{ secrets.LINE_HARNESS_WEBHOOK_URL }}
           MAGITAKU_WEBHOOK_URL: ${{ secrets.MAGITAKU_WEBHOOK_URL }}
+          # maginavi 本番公開まで GitHub Secrets 未登録で運用する
+          # (sync-secrets.sh が未設定をスキップし、relay も転送先に入れない)
+          MAGINAVI_WEBHOOK_URL: ${{ secrets.MAGINAVI_WEBHOOK_URL }}
         run: ./sync-secrets.sh

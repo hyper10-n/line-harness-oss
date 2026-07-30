@@ -29,6 +29,8 @@ const state = {
   /** CAS を 1 回だけ 0 行にして競合を再現する */
   failNextCas: false,
   ranges: [] as Array<{ from: string; to: string }>,
+  /** applicationId → friend_id (機械導出タグの付与先解決に使う) */
+  applicationFriends: new Map<string, string | null>(),
 };
 
 /** 開通後の経路で使う DB。連携状態の書き込みを記録する */
@@ -100,6 +102,21 @@ vi.mock('@line-crm/db', async (importOriginal) => {
       state.links.push(input);
       return { linked: true, supersededCount: 0 };
     }),
+    getJukuApplicationById: vi.fn(async (_db: unknown, id: string) => {
+      if (!state.applicationFriends.has(id)) return null;
+      return { id, friend_id: state.applicationFriends.get(id) ?? null };
+    }),
+    ensureTagByName: vi.fn(async (_db: unknown, name: string) => `tag:${name}`),
+  };
+});
+
+// 名前導出は本物を使い、付与だけ差し替える (juku-routes.test.ts と同じ方針)
+const attachFunnelTagMock = vi.fn(async (..._args: unknown[]) => ({ added: true }));
+vi.mock('./juku-funnel-tags.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./juku-funnel-tags.js')>();
+  return {
+    ...actual,
+    attachFunnelTag: (...args: unknown[]) => attachFunnelTagMock(...args),
   };
 });
 
@@ -147,6 +164,9 @@ beforeEach(() => {
   state.writes = [];
   state.failNextCas = false;
   state.ranges = [];
+  state.applicationFriends = new Map();
+  attachFunnelTagMock.mockClear();
+  attachFunnelTagMock.mockImplementation(async () => ({ added: true }));
 });
 
 describe('resolveJukuDiagnosisAdapter', () => {
@@ -212,6 +232,61 @@ describe('syncJukuDiagnosis (開通後)', () => {
       // 既に現在診断がある応募を自動で差し替えない CAS
       expectedCurrentDiagnosisId: null,
       actor: { actorStaffId: null, actorName: 'system' },
+    });
+  });
+
+  describe('機械導出タグの付与 (ファネル実装要件定義書 §5.3)', () => {
+    test('自動紐づけ成功 (linked=true) 時に診断_受診済みを付与すべき', async () => {
+      // Arrange
+      state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
+      state.applicationFriends.set('app-1', 'friend-1');
+      const adapter = adapterOf([record({ externalId: 'ext-1', lineUserId: 'U1' })]);
+
+      // Act
+      const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+
+      // Assert
+      expect(result.autoLinked).toBe(1);
+      // 第 4 引数は push context (手動紐づけ経路と挙動を揃えるため常に渡す —
+      // env から取り出せなければ undefined になり、attachFunnelTag は push なしで進む)
+      expect(attachFunnelTagMock).toHaveBeenCalledWith(
+        expect.anything(),
+        'friend-1',
+        'tag:診断_受診済み',
+        expect.anything(),
+      );
+    });
+
+    test('紐づけが起きなければタグも付与しないべき', async () => {
+      // Arrange — findJukuAutoLinkTarget が候補なし (自動紐づけの対象外)
+      state.applicationFriends.set('app-1', 'friend-1');
+      const adapter = adapterOf([record({ externalId: 'ext-1', lineUserId: 'U1' })]);
+
+      // Act
+      await syncJukuDiagnosis(recordingDb, {}, { adapter });
+
+      // Assert
+      expect(attachFunnelTagMock).not.toHaveBeenCalled();
+    });
+
+    test('タグ付与が失敗しても sync 自体は成功しチェックポイントを更新すべき', async () => {
+      // Arrange — タグの完遂は pending 台帳 + 自己修復が保証するので、同期を
+      // 巻き戻すと紐づけ済みの結果を毎回取り直すことになる
+      state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
+      state.applicationFriends.set('app-1', 'friend-1');
+      attachFunnelTagMock.mockImplementation(async () => {
+        throw new Error('tag attach failed');
+      });
+      const adapter = adapterOf([record({ externalId: 'ext-1', lineUserId: 'U1' })]);
+
+      // Act
+      const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+
+      // Assert
+      expect(result.autoLinked).toBe(1);
+      const saved = lastStatusWrite();
+      expect(saved?.lastSuccessAt).toBeTruthy();
+      expect(saved?.lastError).toBeNull();
     });
   });
 

@@ -178,6 +178,26 @@ export async function getJukuApplicationsForFriendInRound(
   return result.results;
 }
 
+/**
+ * friend 解決済みの応募を全量。並びは `getJukuApplicationsForFriendInRound` と同じ
+ * (form_submission の created_at 昇順・同値は id 昇順) — 自己修復が同じ分類規則を
+ * 適用するので、集合と並びが違うと計算分類が保存値と食い違って毎回 reconcile が走る。
+ */
+export async function listJukuApplicationsWithSubmissions(
+  db: D1Database,
+): Promise<JukuApplicationWithSubmission[]> {
+  const result = await db
+    .prepare(
+      `SELECT a.*, fs.created_at AS submission_created_at
+         FROM juku_applications a
+         JOIN form_submissions fs ON fs.id = a.form_submission_id
+        WHERE a.friend_id IS NOT NULL
+        ORDER BY fs.created_at ASC, a.id ASC`,
+    )
+    .all<JukuApplicationWithSubmission>();
+  return result.results;
+}
+
 export interface JukuDuplicateMark {
   id: string;
   /** 再構成の材料にした時点の rev。これが変わっていたら適用しない */
@@ -308,6 +328,14 @@ export interface ApplyJukuTransitionInput {
   actorName: string | null;
   /** activity_log に残す内訳 (JSON 文字列) */
   detail?: string | null;
+  /**
+   * 状態変更と「タグ副作用を完遂する意図」の記録を原子化する
+   * (ファネル実装要件定義書 §5.3)。バッチ後・pending 前にクラッシュすると、当選の
+   * ように後の状態から復元できない経験タグが永久に失われるため。
+   * **friend 未紐づけの応募では渡さない** — 経験の記録は同バッチの activity_log が
+   * 担い、後日の紐づけ時に遡及付与される。
+   */
+  tagEffect?: { friendId: string; tagId: string } | null;
 }
 
 /**
@@ -319,11 +347,13 @@ export interface ApplyJukuTransitionInput {
  * 全て 0 行になってバッチは実質何も書かない。
  *
  * 戻り値 applied=false は楽観競合 (呼び出し側が 409 + 最新状態を返す)。
+ * `tagPendingClaimed` は同梱した pending INSERT が自分の行を作ったか
+ * (= existedBefore の否定)。呼び出し側が attachFunnelTag の事前 claim モードへ渡す。
  */
 export async function applyJukuTransition(
   db: D1Database,
   input: ApplyJukuTransitionInput,
-): Promise<{ applied: boolean }> {
+): Promise<{ applied: boolean; tagPendingClaimed: boolean }> {
   const now = jstNow();
   const newRev = crypto.randomUUID();
   const { effects } = input;
@@ -440,8 +470,38 @@ export async function applyJukuTransition(
       ),
   );
 
+  // tag_preexisted は同文内で EXISTS から原子的に確定する。別クエリで調べてから
+  // 書くと、その間の付与を取り違えて定常状態への再付与を未完了と誤認する
+  let tagEffectIndex = -1;
+  if (input.tagEffect) {
+    tagEffectIndex = statements.length;
+    statements.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO juku_tag_effect_pending
+             (friend_id, tag_id, tag_preexisted, created_at)
+           SELECT ?, ?,
+                  EXISTS (SELECT 1 FROM friend_tags WHERE friend_id = ? AND tag_id = ?), ?
+            WHERE EXISTS (SELECT 1 FROM juku_applications WHERE id = ? AND rev = ?)`,
+        )
+        .bind(
+          input.tagEffect.friendId,
+          input.tagEffect.tagId,
+          input.tagEffect.friendId,
+          input.tagEffect.tagId,
+          now,
+          input.id,
+          newRev,
+        ),
+    );
+  }
+
   const results = await db.batch(statements);
-  return { applied: (results[0]?.meta?.changes ?? 0) > 0 };
+  return {
+    applied: (results[0]?.meta?.changes ?? 0) > 0,
+    tagPendingClaimed:
+      tagEffectIndex >= 0 && (results[tagEffectIndex]?.meta?.changes ?? 0) > 0,
+  };
 }
 
 export interface JukuApplicationWithAnswers extends JukuApplicationRow {
