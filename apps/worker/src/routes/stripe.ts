@@ -84,7 +84,7 @@ async function verifyStripeSignature(secret: string, rawBody: string, sigHeader:
 
 stripe.post('/api/integrations/stripe/webhook', async (c) => {
   try {
-    const stripeSecret = (c.env as unknown as Record<string, string | undefined>).STRIPE_WEBHOOK_SECRET;
+    const stripeSecret = c.env.STRIPE_WEBHOOK_SECRET;
     let body: StripeWebhookBody;
 
     if (stripeSecret) {
@@ -98,8 +98,16 @@ stripe.post('/api/integrations/stripe/webhook', async (c) => {
       }
       body = JSON.parse(rawBody) as StripeWebhookBody;
     } else {
-      // シークレット未設定（開発環境向け）
-      body = await c.req.json<StripeWebhookBody>();
+      // シークレット未設定なら受け付けない。このエンドポイントは auth middleware を
+      // スキップする公開経路なので、署名検証なしで本文を信頼すると、誰でも
+      // metadata.line_friend_id を指定してタグ付与・スコアリング・cv_fire の
+      // ファンアウト (automation / outgoing webhook / 通知ルール) を起こせる。
+      // ローカル開発では apps/worker/.dev.vars に STRIPE_WEBHOOK_SECRET を置く。
+      console.error('[stripe] STRIPE_WEBHOOK_SECRET is not configured — webhook refused');
+      return c.json(
+        { success: false, error: 'Stripe webhook is not configured' },
+        503,
+      );
     }
 
     // 冪等性チェック

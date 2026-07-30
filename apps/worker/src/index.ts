@@ -114,6 +114,10 @@ export type Env = {
     ADMIN_ORIGIN?: string;          // Comma-separated admin web origin allowlist for credentialed CORS
     ADMIN_COOKIE_SAMESITE?: string; // Optional override: 'Strict' | 'Lax' | 'None'
     ADMIN_ALLOW_CROSS_SITE?: string; // 'true' opts into SameSite=None cross-site cookies
+    // Stripe webhook 署名検証用。未設定なら /api/integrations/stripe/webhook は
+    // 503 で拒否する (このエンドポイントは auth をスキップする公開経路のため、
+    // 署名検証なしで本文を信頼できない)。
+    STRIPE_WEBHOOK_SECRET?: string;
     // 集客ファネル — maginavi 説明会申込の export API (ファネル実装要件定義書 §4)。
     // **未設定なら同期は完全 no-op** (maginavi 未公開の間も CRM は正常稼働する)。
     // worker 本体の secrets は CI 同期の仕組みが無いので手動 `wrangler secret put`。
