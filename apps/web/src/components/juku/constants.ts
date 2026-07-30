@@ -88,12 +88,12 @@ export const BUS_TOUR_SYMBOLS: Record<string, { symbol: string; className: strin
 
 /** 長文 6 問。詳細パネルの「応募の言葉」セクション (screens §2-1) */
 export const LONG_ANSWER_QUESTIONS: Array<{ key: string; label: string }> = [
-  { key: 'motivation', label: 'Q17 この講座に応募した理由' },
-  { key: 'concern', label: 'Q18 いちばんの困りごと' },
-  { key: 'goal_after_course', label: 'Q19 4 回の講座を終えたときの状態' },
-  { key: 'goal_after_exam', label: 'Q20 受験を終えたときの理想' },
-  { key: 'diversity_view', label: 'Q22 価値観が違う人と話すとき' },
-  { key: 'group_stance', label: 'Q23 グループで大切にしたい姿勢' },
+  { key: 'motivation', label: 'Q16 この講座に応募した理由' },
+  { key: 'concern', label: 'Q17 いちばんの困りごと' },
+  { key: 'goal_after_course', label: 'Q18 4 回の講座を終えたときの状態' },
+  { key: 'goal_after_exam', label: 'Q19 受験を終えたときの理想' },
+  { key: 'diversity_view', label: 'Q21 価値観が違う人と話すとき' },
+  { key: 'group_stance', label: 'Q22 グループで大切にしたい姿勢' },
 ]
 
 /** 折りたたみ群 (screens §2-1 / §2-4) */
@@ -124,6 +124,7 @@ export const DETAIL_SECTIONS: Array<{ title: string; keys: Array<{ key: string; 
       keys: [
         { key: 'email', label: 'メールアドレス' },
         { key: 'phone', label: '電話番号' },
+        { key: 'line_display_name', label: 'LINE 表示名' },
       ],
     },
     {
@@ -137,6 +138,7 @@ export const DETAIL_SECTIONS: Array<{ title: string; keys: Array<{ key: string; 
       title: '同意の記録',
       keys: [
         { key: 'consent_selection', label: '選考制の確認' },
+        { key: 'diagnosis_consent', label: '学校フィット診断の確認' },
         { key: 'consent_rules', label: '参加ルール' },
         { key: 'expectations_check', label: '期待しないこと' },
         { key: 'consent_absence', label: '欠席・振替' },

@@ -41,6 +41,17 @@ export interface JukuValidationError {
   message: string;
 }
 
+/** 希望クラスの設問。3 つとも別のクラスでなければ配席できない */
+const CLASS_CHOICE_LABELS: Record<string, string> = {
+  class_choice_1: '第1希望',
+  class_choice_2: '第2希望',
+  class_choice_3: '第3希望',
+};
+
+/** 同業・教育事業関係者の申告と、その内容 */
+const INDUSTRY_CHECK_FIELD = 'industry_check';
+const INDUSTRY_DETAIL_FIELD = 'industry_detail';
+
 function labelOf(field: JukuFormField): string {
   return field.label?.trim() || field.name;
 }
@@ -65,6 +76,59 @@ export function validateJukuSubmission(
     if (field.type === 'section') continue;
     const error = validateJukuField(field, data[field.name]);
     if (error) return error;
+  }
+
+  return validateJukuCrossFields(fields, data);
+}
+
+/**
+ * 設問をまたいだ検証。単一フィールドの規則では表せない条件だけを見る。
+ *
+ * fields に対象の設問が揃っていなければ素通しする — クライアントは表示中の
+ * セクションの fields だけを渡すので、まだ答えていない先のセクションの条件で
+ * 止めない。サーバーは全 fields を渡すので、迂回した直接 POST では必ず効く。
+ */
+export function validateJukuCrossFields(
+  fields: JukuFormField[],
+  data: Record<string, unknown>,
+): JukuValidationError | null {
+  const present = new Set(fields.map((f) => f.name));
+
+  const picked: Array<{ name: string; value: string }> = [];
+  for (const name of Object.keys(CLASS_CHOICE_LABELS)) {
+    if (!present.has(name)) continue;
+    const value = data[name];
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    const duplicate = picked.find((p) => p.value === value);
+    if (duplicate) {
+      return {
+        field: name,
+        message:
+          `${CLASS_CHOICE_LABELS[duplicate.name]}と${CLASS_CHOICE_LABELS[name]}が同じクラスです。` +
+          '第1希望〜第3希望は、それぞれ異なるクラスを選択してください',
+      };
+    }
+    picked.push({ name, value });
+  }
+
+  if (present.has(INDUSTRY_CHECK_FIELD) && present.has(INDUSTRY_DETAIL_FIELD)) {
+    // 先頭の選択肢が「関わっていません」。それ以外を選んだら内容の記入を求める。
+    // 基準の選択肢が取れないフォーム定義では判定せず素通しする (誤って全員に
+    // 詳細記入を強制しないため。選択肢の妥当性は単一フィールド検証が見る)
+    const notInvolved = fields.find((f) => f.name === INDUSTRY_CHECK_FIELD)?.options?.[0];
+    const selected = data[INDUSTRY_CHECK_FIELD];
+    const detail = data[INDUSTRY_DETAIL_FIELD];
+    const applies =
+      typeof notInvolved === 'string' &&
+      typeof selected === 'string' &&
+      selected.trim() !== '' &&
+      selected !== notInvolved;
+    if (applies && (typeof detail !== 'string' || detail.trim() === '')) {
+      return {
+        field: INDUSTRY_DETAIL_FIELD,
+        message: '同業・教育事業関係者に該当する場合は、関わっている内容をご記入ください',
+      };
+    }
   }
 
   return null;

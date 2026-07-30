@@ -3,6 +3,7 @@ import {
   MAX_TEXT_LENGTH,
   MAX_TEXTAREA_LENGTH,
   hasSections,
+  validateJukuCrossFields,
   validateJukuSubmission,
   type JukuFormField,
 } from './juku-validation.js';
@@ -194,6 +195,143 @@ describe('validateJukuSubmission', () => {
       const data = { ...validAnswers(), motivation: 'あ'.repeat(MAX_TEXTAREA_LENGTH + 1) };
       expect(validateJukuSubmission(FIELDS, data)).toMatchObject({ field: 'motivation' });
     });
+  });
+});
+
+describe('validateJukuCrossFields', () => {
+  const CLASS_OPTIONS = ['A1｜月曜', 'A2｜月曜', 'B1｜火曜'];
+  const CROSS_FIELDS: JukuFormField[] = [
+    { type: 'select', name: 'class_choice_1', label: 'Q25. 第1希望', required: true, options: CLASS_OPTIONS },
+    { type: 'select', name: 'class_choice_2', label: 'Q26. 第2希望', required: true, options: CLASS_OPTIONS },
+    { type: 'select', name: 'class_choice_3', label: 'Q27. 第3希望', required: true, options: CLASS_OPTIONS },
+    {
+      type: 'radio',
+      name: 'industry_check',
+      label: '同業・教育事業関係者の確認',
+      required: true,
+      options: ['小学校受験・幼児教育・教育支援事業には関わっていません', '幼児教室・教育関連事業に関わっています'],
+    },
+    { type: 'textarea', name: 'industry_detail', label: '関わっている内容', required: false },
+  ];
+
+  const INDUSTRY_OPTIONS = CROSS_FIELDS.find((f) => f.name === 'industry_check')!.options!;
+
+  const distinctChoices = {
+    class_choice_1: CLASS_OPTIONS[0],
+    class_choice_2: CLASS_OPTIONS[1],
+    class_choice_3: CLASS_OPTIONS[2],
+    industry_check: INDUSTRY_OPTIONS[0],
+    industry_detail: '',
+  };
+
+  describe('希望クラスの重複 (D1)', () => {
+    test('3 つとも別のクラスなら通過すべき', () => {
+      expect(validateJukuCrossFields(CROSS_FIELDS, distinctChoices)).toBeNull();
+    });
+
+    test('第1希望と第2希望が同じなら、どれが重複か示して拒否すべき', () => {
+      const error = validateJukuCrossFields(CROSS_FIELDS, {
+        ...distinctChoices,
+        class_choice_2: CLASS_OPTIONS[0],
+      });
+      expect(error).toMatchObject({ field: 'class_choice_2' });
+      expect(error?.message).toContain('第1希望と第2希望が同じクラスです');
+      expect(error?.message).toContain('第1希望〜第3希望は、それぞれ異なるクラスを選択してください');
+    });
+
+    test('第2希望と第3希望が同じでも拒否すべき', () => {
+      const error = validateJukuCrossFields(CROSS_FIELDS, {
+        ...distinctChoices,
+        class_choice_3: CLASS_OPTIONS[1],
+      });
+      expect(error).toMatchObject({ field: 'class_choice_3' });
+      expect(error?.message).toContain('第2希望と第3希望が同じクラスです');
+    });
+
+    test('未選択のクラスは重複扱いしないべき (必須検証の担当)', () => {
+      expect(
+        validateJukuCrossFields(CROSS_FIELDS, {
+          ...distinctChoices,
+          class_choice_2: '',
+          class_choice_3: '',
+        }),
+      ).toBeNull();
+    });
+
+    test('その設問がこの画面に無ければ判定しないべき', () => {
+      // 表示中セクションに第3希望が無い状態。値が第1希望と重複していても、
+      // この画面では止めない (サーバーは全 fields を渡すので送信時に効く)
+      const withoutThird = CROSS_FIELDS.filter((f) => f.name !== 'class_choice_3');
+      const duplicated = { ...distinctChoices, class_choice_3: CLASS_OPTIONS[0] };
+      expect(validateJukuCrossFields(withoutThird, duplicated)).toBeNull();
+      expect(validateJukuCrossFields(CROSS_FIELDS, duplicated)).toMatchObject({
+        field: 'class_choice_3',
+      });
+    });
+  });
+
+  describe('同業申告の条件付き必須 (D2)', () => {
+    test('「関わっていません」なら内容が空でも通過すべき', () => {
+      expect(validateJukuCrossFields(CROSS_FIELDS, distinctChoices)).toBeNull();
+    });
+
+    test('該当する選択肢なら内容が空だと拒否すべき', () => {
+      const error = validateJukuCrossFields(CROSS_FIELDS, {
+        ...distinctChoices,
+        industry_check: INDUSTRY_OPTIONS[1],
+      });
+      expect(error).toEqual({
+        field: 'industry_detail',
+        message: '同業・教育事業関係者に該当する場合は、関わっている内容をご記入ください',
+      });
+    });
+
+    test('該当する選択肢でも内容が書かれていれば通過すべき', () => {
+      expect(
+        validateJukuCrossFields(CROSS_FIELDS, {
+          ...distinctChoices,
+          industry_check: INDUSTRY_OPTIONS[1],
+          industry_detail: '幼児教室を運営しています',
+        }),
+      ).toBeNull();
+    });
+
+    test('空白だけの内容は未記入として拒否すべき', () => {
+      expect(
+        validateJukuCrossFields(CROSS_FIELDS, {
+          ...distinctChoices,
+          industry_check: INDUSTRY_OPTIONS[1],
+          industry_detail: '　 ',
+        }),
+      ).toMatchObject({ field: 'industry_detail' });
+    });
+
+    test('申告が未回答なら内容を要求しないべき (必須検証の担当)', () => {
+      expect(
+        validateJukuCrossFields(CROSS_FIELDS, { ...distinctChoices, industry_check: '' }),
+      ).toBeNull();
+    });
+
+    test('基準の選択肢が定義に無い場合は判定せず通過させるべき', () => {
+      // options が欠けたフォーム定義で全員に詳細記入を強制しない (素通しガード)
+      const brokenFields = CROSS_FIELDS.map((f) =>
+        f.name === 'industry_check' ? { ...f, options: undefined } : f,
+      );
+      expect(
+        validateJukuCrossFields(brokenFields, {
+          ...distinctChoices,
+          industry_detail: '',
+        }),
+      ).toBeNull();
+    });
+  });
+
+  test('validateJukuSubmission からも設問またぎの検証が効くべき', () => {
+    const error = validateJukuSubmission(CROSS_FIELDS, {
+      ...distinctChoices,
+      class_choice_3: CLASS_OPTIONS[0],
+    });
+    expect(error).toMatchObject({ field: 'class_choice_3' });
   });
 });
 

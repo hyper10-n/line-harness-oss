@@ -164,6 +164,8 @@ export async function runJukuIntake(
 
   if (input.lineUserId) {
     const lineUserId = input.lineUserId;
+    // 削除後に古い PUT が後着してドラフトを復活させる経路は、保存側の
+    // 応募済みガード (juku-drafts.ts) が塞ぐ
     await run('draft_delete', () => deleteJukuFormDraft(db, input.form.id, lineUserId));
   }
 

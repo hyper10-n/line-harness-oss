@@ -10,7 +10,9 @@
  * URL format: https://liff.line.me/{LIFF_ID}?page=form&id={FORM_ID}
  */
 
-import { validateJukuField } from '../services/juku-validation.js';
+import { validateJukuField, validateJukuCrossFields } from '../services/juku-validation.js';
+import { escapeHtml, renderDescriptionHtml } from './form-text.js';
+import { DRAFT_SAVED_AT_KEY, buildDraftClearBody, readDraftAnswers } from './form-draft.js';
 
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
@@ -104,6 +106,10 @@ interface FormState {
   sectionIndex: number;
   /** セクションをまたいで保持する回答 */
   answers: Record<string, unknown>;
+  /** 保存済みドラフトから回答を復元して開いたか (再開の案内を 1 度だけ出す) */
+  resumedFromDraft: boolean;
+  /** 送信が成立したか。成立後はドラフトを一切保存しない (空ドラフトの再作成防止) */
+  submitted: boolean;
 }
 
 const state: FormState = {
@@ -117,16 +123,12 @@ const state: FormState = {
   sections: [],
   sectionIndex: 0,
   answers: {},
+  resumedFromDraft: false,
+  submitted: false,
 };
 
 // Replier pool loading state (shared between renderFormPage and attachXAutocomplete)
 let _replierPoolReady = false;
-
-function escapeHtml(str: string): string {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
 
 function apiCall(path: string, options?: RequestInit): Promise<Response> {
   return fetch(path, {
@@ -144,6 +146,28 @@ function safeIdToken(): string | null {
     return liff.getIDToken();
   } catch {
     return null;
+  }
+}
+
+/**
+ * getProfile の失敗を握ったまま持ち回る。致命にするかは呼び出し側が決める —
+ * セクション型 (juku) は ID トークンで本人性を確定するので続行できるが、
+ * 非セクション型は送信時の本人特定を profile に頼っているので続行できない
+ */
+type ProfileResult =
+  | { profile: NonNullable<FormState['profile']>; error: null }
+  | { profile: null; error: Error };
+
+async function safeProfile(): Promise<ProfileResult> {
+  try {
+    return { profile: await liff.getProfile(), error: null };
+  } catch (error) {
+    // throw undefined 等の falsy 値でも「失敗した」判定が崩れないよう Error に正規化する
+    // (再 throw 側は profileResult.error の truthiness で非セクション型を止めている)
+    return {
+      profile: null,
+      error: error instanceof Error ? error : new Error(String(error ?? 'プロフィールの取得に失敗しました')),
+    };
   }
 }
 
@@ -169,10 +193,10 @@ function renderField(field: FormField): string {
 
   const required = field.required ? ' required' : '';
   const placeholder = field.placeholder ? ` placeholder="${escapeHtml(field.placeholder)}"` : '';
-  const requiredMark = field.required ? '<span class="required-mark">*</span>' : '';
-  const description = field.description
-    ? `<p class="form-field-description">${nl2br(field.description)}</p>`
-    : '';
+  const requiredMark = field.required
+    ? '<span class="field-chip is-required">必須</span>'
+    : '<span class="field-chip is-optional">任意</span>';
+  const description = renderDescriptionHtml(field.description, 'form-field-description');
 
   // If this is an x_username field, render a fuzzy-search autocomplete input
   if (field.name === 'x_username') {
@@ -288,42 +312,61 @@ function injectStyles(): void {
   style.id = 'form-styles';
   style.textContent = `
     .form-page { max-width: 480px; margin: 0 auto; padding: 16px; }
-    .form-header { text-align: center; margin-bottom: 24px; }
-    .form-header h1 { font-size: 20px; color: #333; margin-bottom: 8px; }
-    .form-description { font-size: 14px; color: #999; }
+    .form-header { text-align: center; margin-bottom: 20px; }
+    .form-header h1 { font-size: 20px; font-weight: 700; line-height: 1.5; color: #1a1a1a; margin-bottom: 8px; }
+    .form-description { font-size: 14px; color: #555; line-height: 1.8; }
     .form-profile { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 12px; }
     .form-profile img { width: 36px; height: 36px; border-radius: 50%; }
     .form-profile span { font-size: 14px; font-weight: 600; }
-    .form-body { background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-    .form-field { margin-bottom: 20px; }
-    .form-label { display: block; font-size: 14px; font-weight: 600; color: #333; margin-bottom: 6px; }
-    .required-mark { color: #e53e3e; margin-left: 2px; }
+    .form-body { background: #fff; border-radius: 12px; padding: 22px 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+    .form-field { margin-bottom: 28px; }
+    .form-label { display: block; font-size: 15px; font-weight: 700; line-height: 1.6; color: #1a1a1a; margin-bottom: 10px; }
+    .field-chip {
+      display: inline-block; margin-left: 6px; padding: 2px 7px; border-radius: 4px;
+      font-size: 11px; font-weight: 700; line-height: 1.5; vertical-align: 2px; white-space: nowrap;
+    }
+    .field-chip.is-required { background: #FFECEC; color: #C53030; border: 1px solid #F7CFCF; }
+    .field-chip.is-optional { background: #F2F2F2; color: #777; border: 1px solid #E4E4E4; }
     .form-input, .form-textarea, .form-select {
-      width: 100%; padding: 12px; border: 1.5px solid #e0e0e0; border-radius: 8px;
-      font-size: 16px; font-family: inherit; background: #fafafa;
-      transition: border-color 0.15s; box-sizing: border-box;
+      width: 100%; padding: 13px 12px; border: 1.5px solid #e0e0e0; border-radius: 10px;
+      font-size: 16px; line-height: 1.6; font-family: inherit; color: #222; background: #fafafa;
+      transition: border-color 0.15s, box-shadow 0.15s, background 0.15s; box-sizing: border-box;
       -webkit-appearance: none;
     }
     .form-input:focus, .form-textarea:focus, .form-select:focus {
       outline: none; border-color: #06C755; background: #fff;
+      box-shadow: 0 0 0 3px rgba(6,199,85,0.14);
     }
-    .form-textarea { resize: vertical; min-height: 80px; }
-    .form-select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23666' d='M6 8L1 3h10z'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; }
+    .form-input::placeholder, .form-textarea::placeholder { color: #aaa; }
+    .form-textarea { resize: vertical; min-height: 132px; line-height: 1.7; }
+    .form-select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23666' d='M6 8L1 3h10z'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; padding-right: 32px; }
     .radio-group, .checkbox-group { display: flex; flex-direction: column; gap: 10px; }
     .radio-group.two-col, .checkbox-group.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .radio-label, .checkbox-label {
-      display: flex; align-items: center; gap: 8px; font-size: 15px; color: #333;
-      padding: 10px 12px; background: #fafafa; border-radius: 8px; border: 1.5px solid #e0e0e0;
-      cursor: pointer; transition: border-color 0.15s;
+      display: flex; align-items: flex-start; gap: 10px; font-size: 14px; line-height: 1.7; color: #333;
+      padding: 13px 14px; background: #fff; border-radius: 10px; border: 1.5px solid #e2e2e2;
+      cursor: pointer; transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
     }
     .radio-label:has(input:checked), .checkbox-label:has(input:checked) {
-      border-color: #06C755; background: #e8faf0;
+      border-color: #06C755; background: #F2FCF6; box-shadow: 0 0 0 1px #06C755;
     }
-    .radio-label input, .checkbox-label input { accent-color: #06C755; width: 18px; height: 18px; }
+    .radio-label input, .checkbox-label input {
+      accent-color: #06C755; width: 18px; height: 18px; margin-top: 3px; flex-shrink: 0;
+    }
+    /* accent-color だと Chrome がコントラスト計算でチェックを黒にするため、
+       checkbox は自前描画で「LINE緑地に白チェック」を保証する */
+    .checkbox-label input[type="checkbox"] {
+      appearance: none; -webkit-appearance: none;
+      border: 2px solid #cfd4da; border-radius: 5px; background: #fff;
+      cursor: pointer; transition: background 0.15s, border-color 0.15s;
+    }
+    .checkbox-label input[type="checkbox"]:checked {
+      border-color: #06C755; background: #06C755 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.5l3.2 3.2 6.4-7'/%3E%3C/svg%3E") center / 14px no-repeat;
+    }
     .radio-label input[type="radio"] { appearance: none; -webkit-appearance: none; width: 18px; height: 18px; border: 2px solid #ccc; border-radius: 50%; background: #fff; cursor: pointer; }
     .radio-label input[type="radio"]:checked { background: #fff; border-color: #06C755; border-width: 5px; }
     .submit-btn {
-      width: 100%; padding: 14px; border: none; border-radius: 8px;
+      width: 100%; padding: 15px; border: none; border-radius: 10px;
       background: #06C755; color: #fff; font-size: 16px; font-weight: 700;
       cursor: pointer; font-family: inherit; margin-top: 8px; transition: opacity 0.15s;
     }
@@ -432,15 +475,53 @@ function injectStyles(): void {
       color: #e53e3e;
       border: 1px solid rgba(229, 62, 62, 0.3);
     }
-    .form-field-description { font-size: 13px; color: #666; line-height: 1.7; margin: 0 0 8px; white-space: normal; }
-    .form-field-hint { font-size: 12px; color: #888; margin: 6px 0 0; }
-    .form-progress { margin-bottom: 16px; }
+    .form-field-description { margin: 0 0 12px; }
+    .form-field-hint { font-size: 12px; color: #888; margin: 8px 0 0; }
+    .form-error-msg { color: #e53e3e; font-size: 14px; font-weight: 600; line-height: 1.6; margin: 10px 0 0; text-align: center; }
+    /* 説明文 (form-text.ts の規約で構造化したブロック) */
+    .fd-para { font-size: 15px; line-height: 1.8; color: #555; margin: 0 0 10px; }
+    .fd-heading {
+      font-size: 15px; font-weight: 700; line-height: 1.5; color: #1a1a1a;
+      margin: 18px 0 8px; padding-left: 10px; border-left: 3px solid #06C755;
+    }
+    .fd-list { list-style: none; margin: 0 0 10px; padding: 0; }
+    .fd-list li { position: relative; padding-left: 16px; font-size: 15px; line-height: 1.7; color: #555; margin-bottom: 7px; }
+    .fd-list li::before {
+      content: ''; position: absolute; left: 3px; top: 0.62em;
+      width: 5px; height: 5px; border-radius: 50%; background: #06C755;
+    }
+    .fd-note {
+      font-size: 13px; line-height: 1.7; color: #666; margin: 0 0 10px;
+      padding: 9px 11px; background: #fafafa; border-left: 3px solid #ddd; border-radius: 0 6px 6px 0;
+    }
+    .fd-kv { margin: 0 0 12px; border: 1px solid #e8e8e8; border-radius: 10px; overflow: hidden; background: #fff; }
+    .fd-kv-row { display: grid; grid-template-columns: minmax(0, 42%) 1fr; border-bottom: 1px solid #eee; }
+    .fd-kv-row:last-child { border-bottom: none; }
+    .fd-kv-row dt {
+      padding: 9px 10px; font-size: 13px; font-weight: 700; line-height: 1.5;
+      color: #4a4a4a; background: #F4F9F6; margin: 0;
+    }
+    .fd-kv-row dd { padding: 9px 10px; font-size: 14px; font-weight: 600; line-height: 1.6; color: #222; margin: 0; }
+    .form-field-description > :last-child, .form-section-desc > :last-child { margin-bottom: 0; }
+    .form-field-description > :first-child, .form-section-desc > :first-child { margin-top: 0; }
+    .form-progress { margin-bottom: 18px; }
     .form-progress-track { height: 6px; background: #e8e8e8; border-radius: 3px; overflow: hidden; }
     .form-progress-fill { height: 100%; background: #06C755; transition: width 0.25s; }
-    .form-progress-text { font-size: 12px; color: #666; margin: 6px 0 0; text-align: right; }
-    .form-section-head { margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1.5px solid #eee; }
-    .form-section-head h2 { font-size: 17px; color: #333; margin: 0 0 8px; }
-    .form-section-head p { font-size: 13px; color: #666; line-height: 1.8; margin: 0; }
+    .form-progress-meta { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 7px; }
+    .form-progress-text { font-size: 12px; font-weight: 600; color: #555; margin: 0; text-align: right; white-space: nowrap; }
+    .form-autosave-note { font-size: 12px; line-height: 1.6; color: #888; margin: 0; }
+    .form-resume-note {
+      display: flex; align-items: flex-start; gap: 8px; margin-bottom: 14px;
+      padding: 10px 12px; background: #EAF9F0; border: 1px solid #BFE9D1; border-radius: 10px;
+      font-size: 13px; line-height: 1.6; color: #167A45;
+    }
+    .form-resume-note .icon { flex-shrink: 0; font-weight: 700; }
+    .form-section-head { margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1.5px solid #eee; }
+    .form-section-step {
+      display: inline-block; margin-bottom: 8px; padding: 3px 9px; border-radius: 999px;
+      background: #EAF9F0; color: #0A9B4A; font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+    }
+    .form-section-head h2 { font-size: 17px; font-weight: 700; line-height: 1.5; color: #1a1a1a; margin: 0 0 10px; }
     .form-nav { display: flex; gap: 10px; margin-top: 8px; }
     .form-nav .submit-btn { flex: 1; margin-top: 0; }
     .back-btn {
@@ -653,9 +734,15 @@ function renderSectionedForm(): void {
 
   const headerHtml = section.header
     ? `<div class="form-section-head">
+        <span class="form-section-step">セクション ${sectionIndex + 1} / ${sections.length}</span>
         <h2>${escapeHtml(section.header.label)}</h2>
-        ${section.header.description ? `<p>${nl2br(section.header.description)}</p>` : ''}
+        ${renderDescriptionHtml(section.header.description, 'form-section-desc')}
       </div>`
+    : '';
+
+  // 再開の案内は開いた直後の 1 画面だけ。進むたびに出すと通知として機能しなくなる
+  const resumeHtml = state.resumedFromDraft
+    ? `<div class="form-resume-note"><span class="icon">↩</span><span>前回の続きから再開しています</span></div>`
     : '';
 
   getApp().innerHTML = `
@@ -664,9 +751,13 @@ function renderSectionedForm(): void {
         <h1>${nl2br(formDef.name)}</h1>
         ${profileHtml}
       </div>
+      ${resumeHtml}
       <div class="form-progress">
         <div class="form-progress-track"><div class="form-progress-fill" style="width:${progress}%"></div></div>
-        <p class="form-progress-text">${sectionIndex + 1} / ${sections.length}</p>
+        <div class="form-progress-meta">
+          <p class="form-autosave-note">入力内容は自動保存されます。途中で閉じても続きから再開できます</p>
+          <p class="form-progress-text">${sectionIndex + 1} / ${sections.length}</p>
+        </div>
       </div>
       <form id="section-form" class="form-body" novalidate>
         ${headerHtml}
@@ -682,8 +773,16 @@ function renderSectionedForm(): void {
     </div>
   `;
 
+  state.resumedFromDraft = false;
+
   restoreSectionAnswers(section);
   attachMaxSelectGuards(section);
+
+  // 「自動保存されます」の約束はここで担保する。次へを押さずに閉じても、
+  // 入力が止まった時点と離脱時に保存される (checkbox / select は change で拾う)
+  const sectionForm = document.getElementById('section-form');
+  sectionForm?.addEventListener('input', scheduleDraftSave);
+  sectionForm?.addEventListener('change', scheduleDraftSave);
 
   document.getElementById('backBtn')?.addEventListener('click', () => {
     // 入力途中でも失わないよう、検証せずに保持する
@@ -803,6 +902,12 @@ function validateSection(
     const error = validateJukuField(field, values[field.name]);
     if (error) return { field: error.field ?? field.name, message: error.message };
   }
+  // 設問をまたぐ条件 (希望クラスの重複・同業申告の内容) は、この画面に出ている
+  // 設問だけを対象にする。値は既回答とこの画面の入力を重ねて渡す
+  const crossError = validateJukuCrossFields(section.fields, { ...state.answers, ...values });
+  if (crossError) {
+    return { field: crossError.field ?? section.fields[0]?.name ?? '', message: crossError.message };
+  }
   return null;
 }
 
@@ -818,7 +923,11 @@ async function loadDraft(): Promise<void> {
       data?: { data?: Record<string, unknown>; sectionIndex?: number | null } | null;
     };
     if (!json.data) return;
-    state.answers = { ...state.answers, ...(json.data.data ?? {}) };
+    // 刻印は回答ではないので取り除く。刻印しか持たないドラフトはここで
+    // 空になり、再開の案内も出ない
+    const restored = readDraftAnswers(json.data.data);
+    if (restored.resumed) state.resumedFromDraft = true;
+    state.answers = { ...state.answers, ...restored.answers };
     const index = json.data.sectionIndex;
     if (typeof index === 'number') {
       state.sectionIndex = Math.max(0, Math.min(index, state.sections.length - 1));
@@ -828,17 +937,102 @@ async function loadDraft(): Promise<void> {
   }
 }
 
-async function saveDraft(): Promise<void> {
+/** LINE 表示名の設問。LIFF ではプロフィールから初期値を入れる (編集可) */
+const LINE_DISPLAY_NAME_FIELD = 'line_display_name';
+
+/**
+ * LINE 表示名の初期値を入れる。loadDraft の後に呼ぶので、再開時は本人が直した
+ * 値が残る (キーが無いときだけ入れる)
+ */
+function prefillLineDisplayName(): void {
+  const displayName = state.profile?.displayName;
+  if (!displayName) return;
+  if (state.answers[LINE_DISPLAY_NAME_FIELD] !== undefined) return;
+  if (!state.formDef?.fields.some((f) => f.name === LINE_DISPLAY_NAME_FIELD)) return;
+  state.answers[LINE_DISPLAY_NAME_FIELD] = displayName;
+}
+
+/** 入力が止まってから保存するまでの待ち時間 */
+const DRAFT_SAVE_DEBOUNCE_MS = 2500;
+
+/**
+ * keepalive 付き fetch の本文上限は 64KiB。超えると送信自体が失敗するので、
+ * 手前で通常の fetch に落とす (離脱前なら概ね完走する)
+ */
+const KEEPALIVE_MAX_BYTES = 60000;
+
+/** 未保存の入力があるか。保存成功で下ろし、失敗時は立てたままにして次の機会に再送する */
+let draftDirty = false;
+let draftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * clientSavedAt は保存の順序をサーバーが判定するための刻印。debounce 保存と
+ * 離脱時の keepalive 保存は到着順が入れ替わり得るので、サーバーはこの値が
+ * 巻き戻る PUT を棄却する。回答ではないので loadDraft で取り除く
+ */
+function draftBody(): string {
+  return JSON.stringify({
+    data: { ...state.answers, [DRAFT_SAVED_AT_KEY]: Date.now() },
+    sectionIndex: state.sectionIndex,
+  });
+}
+
+/**
+ * 送信成立時に、回答を持たないドラフトで上書きする。
+ *
+ * stopDraftSaving() のガードを通さない唯一の保存なので、既存の保存経路
+ * (scheduleDraftSave / saveDraft / flushDraftOnExit) に例外条件を混ぜて緩めず、
+ * 専用の直接 fetch にしてある。best-effort — 失敗しても完了画面は妨げない
+ * (このクリア自体が失敗した場合や、未紐づけ応募 + 端末時計の巻き戻りで
+ * 単調ガードに棄却された場合は古いドラフトが残るが、見えるのは本人の
+ * 実データのみで再送信も重複判定が受け止めるため受容している)。
+ * keepalive: 完了画面は 3 秒後に liff.closeWindow() するため、ページ破棄を
+ * またいで送達させる (本文は数十バイトで keepalive の 64KiB 制限に無縁)
+ */
+function sendDraftClear(): void {
   const { formDef } = state;
-  if (!formDef) return;
+  if (!formDef || state.sections.length === 0) return;
   try {
-    await apiCall(`/api/forms/${formDef.id}/draft`, {
+    void fetch(`/api/forms/${formDef.id}/draft`, {
       method: 'PUT',
-      headers: authHeaders(),
-      body: JSON.stringify({ data: state.answers, sectionIndex: state.sectionIndex }),
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(buildDraftClearBody(Date.now())),
+      keepalive: true,
+    }).catch(() => {
+      /* 送信は成立している。ここは掃除なので失敗しても続行する */
     });
   } catch {
-    /* non-blocking */
+    /* 同上 */
+  }
+}
+
+/** 送信が成立したらドラフトの保存を止める (空ドラフトの再作成を防ぐ) */
+function stopDraftSaving(): void {
+  state.submitted = true;
+  draftDirty = false;
+  if (draftDebounceTimer !== null) {
+    clearTimeout(draftDebounceTimer);
+    draftDebounceTimer = null;
+  }
+}
+
+async function saveDraft(): Promise<void> {
+  const { formDef } = state;
+  if (!formDef || state.submitted) return;
+  const body = draftBody();
+  // 送信を始める前に下ろす。応答待ちの間に入った入力が「保存済み」に
+  // 巻き込まれて消えないようにするため (その入力は再び dirty を立てる)
+  draftDirty = false;
+  try {
+    const res = await apiCall(`/api/forms/${formDef.id}/draft`, {
+      method: 'PUT',
+      headers: authHeaders(),
+      body,
+    });
+    // 失敗は握りつぶさない。dirty のままにして次の debounce / 遷移で再送する
+    if (!res.ok) draftDirty = true;
+  } catch {
+    draftDirty = true;
   }
 }
 
@@ -851,6 +1045,82 @@ let draftSaveChain: Promise<void> = Promise.resolve();
 function queueDraftSave(): Promise<void> {
   draftSaveChain = draftSaveChain.then(saveDraft, saveDraft);
   return draftSaveChain;
+}
+
+/** 表示中セクションの入力値を回答に取り込む (検証はしない — draft は復元用) */
+function captureCurrentSection(): void {
+  const section = state.sections[state.sectionIndex];
+  if (!section) return;
+  Object.assign(state.answers, collectSectionValues(section));
+}
+
+/**
+ * 入力のたびに保存すると PUT が溢れるので、静止してから保存する。
+ * 検証は通さない — 途中まで書いた長文こそ復元したいものなので、
+ * 未完成の値でもそのまま保存する (検証は送信時に行う)
+ */
+function scheduleDraftSave(): void {
+  if (state.submitted) return;
+  draftDirty = true;
+  if (draftDebounceTimer !== null) clearTimeout(draftDebounceTimer);
+  draftDebounceTimer = setTimeout(() => {
+    draftDebounceTimer = null;
+    captureCurrentSection();
+    void queueDraftSave();
+  }, DRAFT_SAVE_DEBOUNCE_MS);
+}
+
+/**
+ * 離脱時に未保存分を送りきる。ページが即座に死んでも配送される keepalive を使う。
+ * sendBeacon は Authorization ヘッダーを付けられず本人特定ができないため使わない
+ */
+function flushDraftOnExit(): void {
+  const { formDef } = state;
+  if (!formDef || state.sections.length === 0 || state.submitted) return;
+  captureCurrentSection();
+  if (!draftDirty) return;
+  if (draftDebounceTimer !== null) {
+    clearTimeout(draftDebounceTimer);
+    draftDebounceTimer = null;
+  }
+
+  const body = draftBody();
+  // keepalive の本文上限 (64KiB) を超えると送信ごと失敗する。長文回答が
+  // 積み上がった終盤ほど起きるので、超える分は通常の fetch に落とす
+  const withinKeepalive = new TextEncoder().encode(body).length <= KEEPALIVE_MAX_BYTES;
+
+  // 送る前に下ろし、失敗したら戻す。タブに戻ってきたときに再送できる状態を保つ
+  draftDirty = false;
+  try {
+    void fetch(`/api/forms/${formDef.id}/draft`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body,
+      keepalive: withinKeepalive,
+    })
+      .then((res) => {
+        if (!res.ok) draftDirty = true;
+      })
+      .catch(() => {
+        draftDirty = true;
+      });
+  } catch {
+    draftDirty = true;
+  }
+}
+
+let draftExitHandlersAttached = false;
+
+/** 離脱の検知は 1 度だけ登録する (画面の再描画ごとに増やさない) */
+function attachDraftExitHandlers(): void {
+  if (draftExitHandlersAttached) return;
+  draftExitHandlersAttached = true;
+  // pagehide は bfcache 退避・タブ破棄を、visibilitychange は
+  // ホーム画面に戻る / アプリ切り替え (iOS で pagehide が来ない経路) を拾う
+  window.addEventListener('pagehide', flushDraftOnExit);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushDraftOnExit();
+  });
 }
 
 /** 画面は即座に進めたうえで、保存の完了 (順序保証つき) を待つ */
@@ -975,6 +1245,9 @@ async function attemptClosedFormRecovery(): Promise<boolean> {
     }
 
     if (res.ok) {
+      // 復元が成立した = 応募は受理済み。以後ドラフトを作り直さない
+      stopDraftSaving();
+      sendDraftClear();
       clearIdempotencyKey(formDef.id);
       renderSuccess();
       return true;
@@ -1024,6 +1297,10 @@ async function submitSectionedForm(): Promise<void> {
     });
 
     if (res.ok) {
+      // 送信成立後にドラフトを保存すると、空の draft が再作成され次回
+      // 「前回の続き」バナー + 空回答で開いてしまう
+      stopDraftSaving();
+      sendDraftClear();
       clearIdempotencyKey(formDef.id);
       renderSuccess();
       return;
@@ -1708,11 +1985,12 @@ export async function initForm(formId: string | null): Promise<void> {
 
   try {
     // Fetch profile and form definition in parallel
-    const [profile, res] = await Promise.all([
-      liff.getProfile(),
+    const [profileResult, res] = await Promise.all([
+      safeProfile(),
       apiCall(`/api/forms/${formId}`),
     ]);
 
+    const profile = profileResult.profile;
     state.profile = profile;
 
     // Try to get friendId from local storage (set by main UUID linking flow)
@@ -1722,9 +2000,11 @@ export async function initForm(formId: string | null): Promise<void> {
       // silent
     }
 
-    // Silent UUID linking (best-effort, so friend metadata saves correctly)
-    const rawIdToken = liff.getIDToken();
-    if (rawIdToken) {
+    // Silent UUID linking (best-effort, so friend metadata saves correctly)。
+    // profile が取れないときは送らない — 非セクション型はこの直後に打ち切るので、
+    // 従来 (getProfile 失敗 = 即エラー画面) と同じく紐づけを発火させないため
+    const rawIdToken = safeIdToken();
+    if (rawIdToken && profile) {
       apiCall('/api/liff/link', {
         method: 'POST',
         body: JSON.stringify({
@@ -1762,6 +2042,20 @@ export async function initForm(formId: string | null): Promise<void> {
 
     state.formDef = json.data;
 
+    // section を含むフォーム (juku 応募フォーム) は段階表示 + ドラフト再開に切り替える。
+    // section が無ければ従来の 1 ページ / X Harness 2 ページ描画のまま
+    state.sections = json.data.fields.some((f) => f.type === 'section')
+      ? splitIntoSections(json.data.fields)
+      : [];
+
+    // 非セクション型は送信時の本人特定を state.profile だけに頼っているので、
+    // プロフィールが取れないまま開くと匿名送信 (タグ・シナリオ等の副作用なし) に
+    // なる。従来どおりここで打ち切る。セクション型は ID トークンで本人性を
+    // 確定するため profile 無しでも続行してよい
+    if (state.sections.length === 0 && profileResult.error) {
+      throw profileResult.error;
+    }
+
     // フォーム無効化は入力を止めるゲートだが、受付済み送信の完了はそれとは別。
     // 保留中の Idempotency-Key があるなら、無効化の案内より先に復元を試みる
     // (無効化と応答喪失が重なったとき、復元の入口に到達できなくなるのを防ぐ)
@@ -1769,13 +2063,6 @@ export async function initForm(formId: string | null): Promise<void> {
       if (await attemptClosedFormRecovery()) return;
       renderFormError('このフォームは現在受付を停止しています');
       return;
-    }
-
-    // section を含むフォーム (juku 応募フォーム) は段階表示 + ドラフト再開に切り替える。
-    // section が無ければ従来の 1 ページ / X Harness 2 ページ描画のまま
-    state.sections = splitIntoSections(json.data.fields);
-    if (!json.data.fields.some((f) => f.type === 'section')) {
-      state.sections = [];
     }
 
     // og-resolver.ts のタイトルラダーと優先順を揃える。空白のみの og_title を
@@ -1813,6 +2100,8 @@ export async function initForm(formId: string | null): Promise<void> {
 
     if (state.sections.length > 0) {
       await loadDraft();
+      prefillLineDisplayName();
+      attachDraftExitHandlers();
     }
 
     render();
