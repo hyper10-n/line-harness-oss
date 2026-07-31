@@ -84,6 +84,8 @@ function makeApplication(overrides: Partial<AppRow> = {}): AppRow {
     // 再現が同じ値に落ちて、競合テストが素通りする
     rev: nextRev(),
     confirmation_status: 'pending',
+    entitlement_revoked_at: null,
+    entitlement_revoked_reason: null,
     created_at: '2026-07-29T00:00:00.000+09:00',
     updated_at: '2026-07-29T00:00:00.000+09:00',
     submission_created_at: '2026-07-29T00:00:00.000+09:00',

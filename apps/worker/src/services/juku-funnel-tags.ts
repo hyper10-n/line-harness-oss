@@ -460,6 +460,12 @@ export async function runJukuFunnelTagSelfHeal(
     derived.push(...(await deriveDiagnosisTags(db)));
   }
 
+  // 手順 4.5: payments → `塾<期>_入金済み` (決済実装要件定義書 §8-3)
+  if (budget.remaining > 0) {
+    spend(1);
+    derived.push(...(await derivePaidTags(db)));
+  }
+
   // 手順 5: applied milestone の全量調整。groups/submissions (帰属チェックの
   // 提出日時集合) は scanned 全体 (フィルタ前) から作る — round 粒度で scanned
   // 自体を絞ると、同じ friend×cohort の他 round の提出日時が集合から漏れ、
@@ -694,6 +700,33 @@ async function deriveDiagnosisTags(db: D1Database): Promise<DerivedTag[]> {
     lineAccountId: row.line_account_id,
     friendId: row.friend_id,
     name: DIAGNOSIS_TAG,
+  }));
+}
+
+/**
+ * 入金済みタグの導出 (決済実装要件定義書 §8-3)。friend・cohort の正は応募側。
+ *
+ * `effects_status='held'` を除くのが要点 — 取消済み / 無効化中の行への入金は人の
+ * 裁定待ちで、裁定前にタグを先行付与しない。**剥奪はしない**（返金・expired への
+ * 転落でもタグは残る。タグは経験の記録で、金額の正は §12-2 の決済記録が持つ）。
+ */
+async function derivePaidTags(db: D1Database): Promise<DerivedTag[]> {
+  const rows = await db
+    .prepare(
+      `SELECT DISTINCT a.line_account_id, a.friend_id, a.cohort
+         FROM payments p
+         JOIN juku_applications a ON a.id = p.target_id
+        WHERE p.purpose = 'juku_tuition'
+          AND p.status = 'paid'
+          AND p.effects_status != 'held'
+          AND a.friend_id IS NOT NULL`,
+    )
+    .all<{ line_account_id: string; friend_id: string; cohort: string }>();
+
+  return rows.results.map((row) => ({
+    lineAccountId: row.line_account_id,
+    friendId: row.friend_id,
+    name: jukuTagName(row.cohort, 'paid'),
   }));
 }
 

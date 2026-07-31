@@ -1,99 +1,263 @@
 import {
+  claimJukuDiagnosisResultUrlSend,
   ensureTagByName,
-  findJukuAutoLinkTarget,
+  getCurrentJukuDiagnosisForApplication,
   getAccountSetting,
+  getFriendById,
   getJukuApplicationById,
+  getJukuDiagnosisResultUrlTarget,
   getJukuFormSettingsList,
   linkJukuDiagnosis,
+  linkJukuDiagnosisAsPast,
+  listJukuDiagnosisResultUrlTargets,
+  recordJukuDiagnosisIntakeError,
+  resolveJukuDiagnosisResultUrlSend,
+  saveJukuDiagnosisSnapshot,
+  setJukuDiagnosisIntegrityError,
   toJstString,
-  upsertJukuDiagnosisResult,
   wasJukuDiagnosisManuallyUnlinked,
+  type JukuDiagnosisResultUrlTarget,
+  type JukuDiagnosisRow,
 } from '@line-crm/db';
 import { DIAGNOSIS_TAG, attachFunnelTag } from './juku-funnel-tags.js';
 import type { ImmediatePushContext } from './immediate-first-step.js';
 
 // =============================================================================
-// 志望校選び塾 — 診断結果の取り込み adapter (実装要件定義書 §3 / §7 判断 #5)
+// 志望校選び塾 — 診断結果の取り込み (決済実装要件定義書 §11 / docs/50 v3 §5-1)
 //
-// **診断側 I/F は合意待ち (spec §12-2)**。本ファイルは §12-2 の暫定方針どおり
-// 「インターフェースの定義 + 差し替えポイントの分離 + 未開通時の no-op」だけを
-// 実装する。受け口 (pull / push / webhook) の選定・エンドポイント・認証方式・
-// payload の JSON スキーマはいずれも I/F 合意で決める論点なので、ここでは
-// **一切決め打ちしない**:
-//   - HTTP クライアントも設定値も持たない (resolveJukuDiagnosisAdapter が null)
-//   - payload は不透明な JSON として保存し、この層では構造を解釈しない
-//     (必須 4 項目 = 識別子・LINE userId・実施日時・サマリー本体 のみ型に持つ。
-//      spec §7.3.2 の必須度「必須」に対応)
-//
-// 未開通の間は取り込み経路が存在しない = 未突合プールは空で、紐づけ UI は空状態
-// で動く (spec §11 の「診断なし縮退」と一致)。手動での結果登録機能は作らない。
+// v3 で骨格が変わった点 (旧実装との差分):
+//   - 突合キーが **封筒の `jukuApplicationId` 完全一致**になった (旧: lineUserId
+//     集約)。加えて応募の現在 `line_user_id` と封筒 `lineUserId` の照合を通す —
+//     本人一致検証 (docs/50 §4-3) があるので不一致の発生自体が異常の信号
+//   - スナップショットは**不変**。同一 externalId の再受信は内容を変えず、差分は
+//     integrity_error に積む (§11-4)
+//   - 再受診は**自動差し替え**。current より古い後着は未突合に落とさず
+//     「過去受診として直接紐づけ」る (§11-3 — 落とすと entitlement の
+//     basis=result が none になり docs/50 §5-3 の契約に反する)
+//   - 取得窓は `from = 前回 to − 5 分` / `to = now − 60 秒`。チェックポイントに
+//     保存するのは **実際に照会した `to`**、かつ**全ページ完走時のみ** (§11-5)
 // =============================================================================
 
-/** 診断側から受け取る結果 1 件。payload の中身は I/F 合意で確定する */
-export interface JukuDiagnosisRecord {
-  /** 結果の識別子 (spec §7.3.2 必須)。再取得・重複受信の同一判定の基準 */
+/** docs/50 §5-1 の 1 件レスポンス。payload の構造はこの層では解釈しない */
+export interface JukuDiagnosisEnvelope {
   externalId: string;
-  /** LINE userId (spec §7.3.2 必須)。友だち・応募との自動紐づけキー */
-  lineUserId: string | null;
-  /** 診断実施日時 (spec §7.3.2 必須) */
-  takenAt: string | null;
-  /** 受領サマリー一式。構造は解釈せずそのまま保存する */
+  lineUserId: string;
+  jukuApplicationId: string;
+  cohort: string;
+  takenAt: string;
+  schemaVersion: number;
+  engineVersion: string;
+  datasetVersion: string;
+  respondentDisplayName: string;
+  childGender: string | null;
+  resultUrl: string;
   payload: unknown;
 }
 
+export interface JukuDiagnosisPage {
+  items: unknown[];
+  nextCursor: string | null;
+}
+
 /**
- * 診断側との接続。**この 2 メソッドが I/F 合意の対象**:
- *   - fetchByUserId  : LINE userId 指定の 1 件取得 (spec §7.3.1 の pull 第一候補)
- *   - listByDateRange: 実施日時範囲の列挙 (未突合プールの形成に必須。spec §7.3.2)
+ * 診断側との接続 (docs/50 §5-1)。
+ *   - listByRange   : 期間 + カーソルの一覧 (定期取得)
+ *   - fetchByLineUserId: 本人の全結果 (オンデマンド照会 — 窓の制約なし)
  */
 export interface JukuDiagnosisAdapter {
-  fetchByUserId(lineUserId: string): Promise<JukuDiagnosisRecord | null>;
-  listByDateRange(range: { from: string; to: string }): Promise<JukuDiagnosisRecord[]>;
+  listByRange(input: {
+    from: string;
+    to: string;
+    cursor?: string | null;
+    limit?: number;
+  }): Promise<JukuDiagnosisPage>;
+  fetchByLineUserId(lineUserId: string): Promise<unknown[]>;
+}
+
+/** 取得失敗の分類 (§11-1)。retryable=false は設定事故で、再試行しても直らない */
+export class JukuDiagnosisFetchError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = 'JukuDiagnosisFetchError';
+  }
+}
+
+export interface JukuDiagnosisEnv {
+  DIAGNOSIS_RESULTS_URL?: string;
+  DIAGNOSIS_RESULTS_TOKEN?: string;
+  LINE_CHANNEL_ACCESS_TOKEN?: string;
+  WORKER_URL?: string;
+}
+
+const PAGE_LIMIT = 100;
+
+/**
+ * env から本番接続を組み立てる。**未設定なら null = 完全 no-op** (現行の縮退を
+ * 維持する)。null の間は sync_status キーを作らない — キーが存在すると画面が
+ * 「連携停止中」の帯を出す。
+ */
+export function resolveJukuDiagnosisAdapter(env: unknown): JukuDiagnosisAdapter | null {
+  const config = env as JukuDiagnosisEnv | null | undefined;
+  const baseUrl = config?.DIAGNOSIS_RESULTS_URL?.trim();
+  const token = config?.DIAGNOSIS_RESULTS_TOKEN?.trim();
+  if (!baseUrl || !token) return null;
+
+  const request = async (params: URLSearchParams): Promise<unknown> => {
+    const url = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}${params.toString()}`;
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    } catch (err) {
+      // 到達自体が失敗。ネットワーク断は再試行で直る
+      throw new JukuDiagnosisFetchError(
+        `diagnosis fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+        0,
+        true,
+      );
+    }
+    if (!res.ok) {
+      // 401 = トークン設定事故 / 400 = 呼び出し不備。どちらも再試行で直らないので
+      // 再試行可否を分けて連携状態に残す (§11-1)
+      const retryable = res.status === 429 || res.status >= 500;
+      throw new JukuDiagnosisFetchError(
+        `diagnosis fetch returned ${res.status}`,
+        res.status,
+        retryable,
+      );
+    }
+    return res.json();
+  };
+
+  return {
+    async listByRange({ from, to, cursor, limit }) {
+      const params = new URLSearchParams({ from, to, limit: String(limit ?? PAGE_LIMIT) });
+      if (cursor) params.set('cursor', cursor);
+      const body = (await request(params)) as { items?: unknown; nextCursor?: unknown };
+      return {
+        items: Array.isArray(body?.items) ? body.items : [],
+        nextCursor: typeof body?.nextCursor === 'string' ? body.nextCursor : null,
+      };
+    },
+    async fetchByLineUserId(lineUserId) {
+      const body = await request(new URLSearchParams({ lineUserId }));
+      // 個別照会は「該当ユーザーの全結果」。配列でも {items} でも受ける
+      if (Array.isArray(body)) return body;
+      const items = (body as { items?: unknown })?.items;
+      return Array.isArray(items) ? items : [];
+    },
+  };
+}
+
+// ─── 封筒検証 (§11-6) ────────────────────────────────────────────────────────
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHILD_GENDER_VALUES = new Set(['girl', 'boy']);
+
+export type EnvelopeValidation =
+  | { ok: true; envelope: JukuDiagnosisEnvelope }
+  | { ok: false; reason: string; summary: string };
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 /**
- * ★ 差し替えポイント ★
+ * 本人性に関わる値を未検証で取り込まない (§11-6)。不備の封筒は**行を作らず**
+ * `juku_diagnosis_intake_errors` に積む。
  *
- * I/F 合意 (spec §12-2) の後、ここに adapter の実装を返す分岐を差し込む。
- * 合意前は常に null = 取り込み経路なし。**null の間は sync_status キーを作らない**
- * ことが縮退の要 (§2.3): キーが存在すると画面が「連携停止中」の帯を出してしまう。
+ * `schemaVersion` の完全一致は前方非互換で正しい: 診断側の版上げは docs/50 経由の
+ * 契約更改を伴う取り決めなので、未知バージョンは黙って別スキーマを parse せず
+ * 契約更改を待つ。
  */
-export function resolveJukuDiagnosisAdapter(_env: unknown): JukuDiagnosisAdapter | null {
-  return null;
+export function validateJukuDiagnosisEnvelope(raw: unknown): EnvelopeValidation {
+  const e = (raw ?? {}) as Record<string, unknown>;
+  // 要約に payload 本文・氏名は入れない (§2-3)
+  const summary = JSON.stringify({
+    hasExternalId: nonEmptyString(e.externalId),
+    externalId: nonEmptyString(e.externalId) ? e.externalId : null,
+    jukuApplicationId: nonEmptyString(e.jukuApplicationId) ? e.jukuApplicationId : null,
+    cohort: nonEmptyString(e.cohort) ? e.cohort : null,
+    schemaVersion: typeof e.schemaVersion === 'number' ? e.schemaVersion : null,
+  });
+  const fail = (reason: string): EnvelopeValidation => ({ ok: false, reason, summary });
+
+  if (!nonEmptyString(e.externalId) || !UUID_RE.test(e.externalId)) {
+    return fail('external_id_not_uuid');
+  }
+  if (!nonEmptyString(e.lineUserId)) return fail('line_user_id_missing');
+  if (!nonEmptyString(e.jukuApplicationId)) return fail('juku_application_id_missing');
+  if (!nonEmptyString(e.cohort)) return fail('cohort_missing');
+  if (e.schemaVersion !== 2) return fail('schema_version_mismatch');
+  // takenAt は最新選択の判定基準なのでパース可能性まで見る
+  if (!nonEmptyString(e.takenAt) || Number.isNaN(Date.parse(e.takenAt))) {
+    return fail('taken_at_unparsable');
+  }
+  if (!nonEmptyString(e.engineVersion)) return fail('engine_version_missing');
+  if (!nonEmptyString(e.datasetVersion)) return fail('dataset_version_missing');
+  if (!nonEmptyString(e.respondentDisplayName)) return fail('respondent_display_name_missing');
+  if (!nonEmptyString(e.resultUrl) || !isHttpUrl(e.resultUrl)) return fail('result_url_invalid');
+  if (e.childGender != null && !CHILD_GENDER_VALUES.has(String(e.childGender))) {
+    return fail('child_gender_out_of_range');
+  }
+
+  return {
+    ok: true,
+    envelope: {
+      externalId: e.externalId,
+      lineUserId: e.lineUserId,
+      jukuApplicationId: e.jukuApplicationId,
+      cohort: e.cohort,
+      takenAt: e.takenAt,
+      schemaVersion: 2,
+      engineVersion: e.engineVersion,
+      datasetVersion: e.datasetVersion,
+      respondentDisplayName: e.respondentDisplayName,
+      childGender: e.childGender == null ? null : String(e.childGender),
+      resultUrl: e.resultUrl,
+      payload: e.payload,
+    },
+  };
 }
 
-export interface JukuDiagnosisSyncResult {
-  /** adapter 未開通。DB も account_settings も一切触っていない */
-  skipped: boolean;
-  fetched: number;
-  /** 新規に取り込んだ結果の件数 */
-  created: number;
-  /** 自動紐づけできた件数 (有効応募が 1 件の友だちの結果) */
-  autoLinked: number;
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
+
+// ─── 取得窓とチェックポイント (§11-5) ────────────────────────────────────────
 
 const SYNC_STATUS_KEY = 'juku_diagnosis_sync_status';
 
-/**
- * 前回成功に少し重ねて取り直す幅。診断側の実施日時と受信の間のずれ・境界の
- * 取りこぼしを吸収する (再受信は external_id の upsert で吸収される)。
- */
-const OVERLAP_MS = 60 * 60 * 1000;
+/** 前回 `to` に重ねる幅。境界の取りこぼしを吸収する (再受信は externalId 一意で無害) */
+const OVERLAP_MS = 5 * 60 * 1000;
 
-/**
- * 初回 (成功記録なし) の取得下限。募集開始より十分前に置き、開通前に溜まった
- * 結果を初回で全部拾う。**I/F 合意時の確認事項**: 診断側の listByDateRange が
- * 広い範囲をページングなしで返せるか (返せないなら分割取得に変える)。
- */
+/** 上限を現在から少し戻す。書き込み途中の直近レコードを取り逃さないため */
+const TO_LAG_MS = 60 * 1000;
+
+/** 初回 (成功記録なし) の取得下限。開通前に溜まった結果を初回で全部拾う */
 const INITIAL_FROM = '2020-01-01T00:00:00.000+09:00';
 
 /** システム起点の記録 (§2.1 の actor 規則。DB 行を持たないので staff_id は NULL) */
 const SYSTEM_ACTOR = { actorStaffId: null, actorName: 'system' };
 
 interface SyncStatus {
+  /**
+   * **実際に照会した `to`** (§11-5)。`now` を保存すると重なり窓が契約より
+   * 1 分短くなる。全ページ完走時にだけ進める
+   */
+  lastQueriedTo?: string | null;
   lastSuccessAt?: string | null;
   lastErrorAt?: string | null;
   lastError?: string | null;
+  lastErrorRetryable?: boolean | null;
 }
 
 function parseSyncStatus(raw: string | null): SyncStatus {
@@ -111,14 +275,14 @@ async function jukuAccountIds(db: D1Database): Promise<string[]> {
 }
 
 /**
- * 取得窓の下限。**全 OA のうち最も古い lastSuccessAt** を採る — OA ごとに記録が
- * ずれても、取りこぼす側に倒さない (重複取得は upsert が吸収する)。
+ * 取得窓の下限。**全 OA のうち最も古い `lastQueriedTo`** から 5 分戻す — OA ごとに
+ * 記録がずれても取りこぼす側に倒さない (重複取得は externalId 一意が吸収する)。
  */
 async function resolveFrom(db: D1Database, accountIds: string[]): Promise<string> {
   let oldest: number | null = null;
   for (const accountId of accountIds) {
     const status = parseSyncStatus(await getAccountSetting(db, accountId, SYNC_STATUS_KEY));
-    const at = status.lastSuccessAt ? Date.parse(status.lastSuccessAt) : NaN;
+    const at = status.lastQueriedTo ? Date.parse(status.lastQueriedTo) : NaN;
     // 成功記録が 1 つでも無い OA があれば全期間から取り直す
     if (Number.isNaN(at)) return INITIAL_FROM;
     oldest = oldest === null ? at : Math.min(oldest, at);
@@ -128,15 +292,10 @@ async function resolveFrom(db: D1Database, accountIds: string[]): Promise<string
 }
 
 /**
- * 連携状態の記録 (§2.3)。応募フォーム設定を持つ OA すべてに同じ値を書く
- * (一覧 API は期の OA でこのキーを読む)。
+ * 連携状態の記録 (§2.3)。応募フォーム設定を持つ OA すべてに同じ値を書く。
  *
  * 読んだ値を条件にした CAS で書く — 素の UPSERT だと、並行実行時に
  * 「成功の記録がエラーの記録を消す (またはその逆)」が起きる。
- *
- * 3 者以上が同時に書くと 1 回のやり直しでは収束せず記録を落とし得るが、起動は
- * 単一の cron tick のみで同時実行は 2 面が上限のため受容する (失う内容も
- * 連携状態の表示値に限られる)。
  */
 async function recordSyncStatus(db: D1Database, patch: SyncStatus): Promise<void> {
   for (const accountId of await jukuAccountIds(db)) {
@@ -162,11 +321,8 @@ async function recordSyncStatus(db: D1Database, patch: SyncStatus): Promise<void
   }
 }
 
-/**
- * env (診断 I/F 合意待ちのため型は unknown) から push context を安全に取り出す。
- * 取り出せなければ undefined を返し、attachFunnelTag は push なしで進む
- * (シナリオ登録自体は行われるが、delay-0 の最初のステップは cron 配信待ちになる)。
- */
+// ─── 突合と紐づけ (§11-2 / §11-3) ────────────────────────────────────────────
+
 function pushContextFromEnv(env: unknown): ImmediatePushContext | undefined {
   if (typeof env !== 'object' || env === null) return undefined;
   const token = (env as Record<string, unknown>).LINE_CHANNEL_ACCESS_TOKEN;
@@ -179,14 +335,13 @@ function pushContextFromEnv(env: unknown): ImmediatePushContext | undefined {
 }
 
 /**
- * 自動紐づけ成功時の `診断_受診済み` (ファネル実装要件定義書 §5.3)。
+ * 突合成立時の `診断_受診済み` (ファネル実装要件定義書 §5.3)。
  *
- * タグの失敗で同期を巻き戻さない — 例外を投げると lastError が記録されて
- * チェックポイントが据え置かれ、紐づけ済みの結果を毎回取り直すことになる。
- * 付与の完遂は pending 台帳 + 自己修復が保証する。
+ * **回帰境界 (§17)**: 突合経路の書き換えでこの付与を落とさない。現在結果への
+ * 紐づけでも過去受診の直接紐づけでも付ける — タグは経験の記録で受診単位に依らない。
  *
- * push context を渡す — 手動紐づけ経路 (routes/juku.ts の attachDiagnosisTag) と
- * 挙動を揃え、delay-0 シナリオの最初のステップを cron 待ちにせず即時配信する。
+ * タグの失敗で同期を巻き戻さない — 例外を投げるとチェックポイントが据え置かれ、
+ * 紐づけ済みの結果を毎回取り直すことになる。付与の完遂は自己修復が保証する。
  */
 async function attachDiagnosisTag(
   db: D1Database,
@@ -205,119 +360,361 @@ async function attachDiagnosisTag(
 }
 
 /**
- * 診断結果の定期突合 (6h tick。§7 判断 #6)。
+ * 現在結果と後着結果のどちらが新しいか (§11-3)。
+ * tie は `externalId` の辞書順が大きい方を新しいとみなす — バッチ内複数結果・
+ * 個別照会・バッチ跨ぎの順序逆転でも判定が実行順に依存しないようにする。
+ */
+export function isNewerSnapshot(
+  candidate: { takenAt: string | null; externalId: string },
+  current: { takenAt: string | null; externalId: string },
+): boolean {
+  const a = candidate.takenAt ? Date.parse(candidate.takenAt) : Number.NaN;
+  const b = current.takenAt ? Date.parse(current.takenAt) : Number.NaN;
+  // 現在結果の日時が読めないなら後着を新しいとみなす (壊れた行を current に残さない)
+  if (Number.isNaN(b)) return true;
+  if (Number.isNaN(a)) return false;
+  if (a !== b) return a > b;
+  return candidate.externalId.localeCompare(current.externalId) > 0;
+}
+
+export interface JukuDiagnosisSyncResult {
+  /** adapter 未開通。DB も account_settings も一切触っていない */
+  skipped: boolean;
+  fetched: number;
+  /** 新規に取り込んだ結果の件数 */
+  created: number;
+  /** 自動紐づけできた件数 (現在結果 + 過去受診の直接紐づけ) */
+  autoLinked: number;
+  /** 封筒検証で弾いた件数 */
+  rejected: number;
+  /** 突合できず整合記録に載せた件数 */
+  unmatched: number;
+}
+
+const EMPTY_RESULT: JukuDiagnosisSyncResult = {
+  skipped: true,
+  fetched: 0,
+  created: 0,
+  autoLinked: 0,
+  rejected: 0,
+  unmatched: 0,
+};
+
+/**
+ * 封筒 1 件の取り込み: 検証 → 保存 → 突合 → 紐づけ。
+ * 例外は投げない (1 件の異常で残りの取り込みを止めない)。
+ */
+async function ingestEnvelope(
+  db: D1Database,
+  raw: unknown,
+  push: ImmediatePushContext | undefined,
+  counters: { created: number; autoLinked: number; rejected: number; unmatched: number },
+  onMatched: (row: JukuDiagnosisRow, envelope: JukuDiagnosisEnvelope) => Promise<void>,
+): Promise<void> {
+  const validation = validateJukuDiagnosisEnvelope(raw);
+  if (!validation.ok) {
+    counters.rejected += 1;
+    await recordJukuDiagnosisIntakeError(db, {
+      reason: validation.reason,
+      envelopeSummary: validation.summary,
+    });
+    return;
+  }
+  const envelope = validation.envelope;
+
+  const { row, created } = await saveJukuDiagnosisSnapshot(db, {
+    externalId: envelope.externalId,
+    lineUserId: envelope.lineUserId,
+    takenAt: envelope.takenAt,
+    payload: envelope.payload === undefined ? null : JSON.stringify(envelope.payload),
+    cohort: envelope.cohort,
+    schemaVersion: envelope.schemaVersion,
+    engineVersion: envelope.engineVersion,
+    datasetVersion: envelope.datasetVersion,
+    respondentDisplayName: envelope.respondentDisplayName,
+    childGender: envelope.childGender,
+    resultUrl: envelope.resultUrl,
+    envelopeApplicationId: envelope.jukuApplicationId,
+  });
+  if (created) counters.created += 1;
+
+  // 既に紐づけ済み・対象外処分済みは触らない (人の判断・過去の突合を上書きしない)
+  if (row.application_id || row.archived === 1) return;
+
+  const application = await getJukuApplicationById(db, envelope.jukuApplicationId);
+  if (!application) {
+    counters.unmatched += 1;
+    await setJukuDiagnosisIntegrityError(db, row.id, 'application_not_found');
+    return;
+  }
+
+  // 応募の**現在の** line_user_id と照合する。本人一致検証 (docs/50 §4-3) を
+  // 通っているはずなので、不一致の発生自体が異常の信号
+  const friend = application.friend_id ? await getFriendById(db, application.friend_id) : null;
+  if (!friend?.line_user_id || friend.line_user_id !== envelope.lineUserId) {
+    counters.unmatched += 1;
+    await setJukuDiagnosisIntegrityError(db, row.id, 'line_user_id_mismatch');
+    return;
+  }
+
+  // 人が解除した組み合わせは自動で戻さない
+  if (
+    await wasJukuDiagnosisManuallyUnlinked(db, {
+      diagnosisId: row.id,
+      applicationId: application.id,
+    })
+  ) {
+    return;
+  }
+
+  const current = await getCurrentJukuDiagnosisForApplication(db, application.id);
+  const snapshot = { externalId: row.external_id, takenAt: row.taken_at };
+
+  let linked = false;
+  if (!current) {
+    linked = (
+      await linkJukuDiagnosis(db, {
+        diagnosisId: row.id,
+        applicationId: application.id,
+        linkKind: 'auto',
+        expectedCurrentDiagnosisId: null,
+        actor: SYSTEM_ACTOR,
+        snapshot,
+      })
+    ).linked;
+  } else if (
+    isNewerSnapshot(
+      { takenAt: row.taken_at, externalId: row.external_id },
+      { takenAt: current.taken_at, externalId: current.external_id },
+    )
+  ) {
+    // 再受診の自動差し替え。旧結果は応募参照を維持したまま過去受診へ降格する
+    linked = (
+      await linkJukuDiagnosis(db, {
+        diagnosisId: row.id,
+        applicationId: application.id,
+        linkKind: 'auto',
+        expectedCurrentDiagnosisId: current.id,
+        actor: SYSTEM_ACTOR,
+        snapshot,
+      })
+    ).linked;
+  } else {
+    // current より古い後着。未突合に落とさず過去受診として直接紐づける
+    linked = (
+      await linkJukuDiagnosisAsPast(db, {
+        diagnosisId: row.id,
+        applicationId: application.id,
+        actor: SYSTEM_ACTOR,
+        snapshot,
+      })
+    ).linked;
+  }
+
+  if (!linked) return;
+
+  counters.autoLinked += 1;
+  await attachDiagnosisTag(db, application.id, push);
+  await onMatched(row, envelope);
+}
+
+/**
+ * 診断結果の定期取り込み (6h tick — 判断 #18)。
  *
- * 自動紐づけの条件は spec §7.3.1 のとおり「LINE userId で解決した友だちの有効応募
- * (重複(旧)・重複(新) を除く) が 1 件」のときだけ。0 件・2 件以上は未突合のまま
- * 残し、UC5 の紐づけ解消 UI で人が判断する (推測で確定しない)。
+ * ページングを最後まで辿り切ったときにだけチェックポイントを進める (§11-5):
+ * 途中で失敗したら部分取得を破棄し、次回同じ窓を再照会する。保存すると未取得
+ * ページが恒久的に飛ぶ。
  */
 export async function syncJukuDiagnosis(
   db: D1Database,
   env: unknown,
-  options: { now?: Date; adapter?: JukuDiagnosisAdapter | null } = {},
+  options: {
+    now?: Date;
+    adapter?: JukuDiagnosisAdapter | null;
+    onMatched?: (row: JukuDiagnosisRow, envelope: JukuDiagnosisEnvelope) => Promise<void>;
+  } = {},
 ): Promise<JukuDiagnosisSyncResult> {
   const adapter =
     options.adapter !== undefined ? options.adapter : resolveJukuDiagnosisAdapter(env);
-
-  // 未開通。ここで返さないと sync_status キーが作られ、24 時間後に全画面が
-  // 「診断結果の連携が停止しています」を出す (I/F はまだ存在しないのに)
-  if (!adapter) {
-    return { skipped: true, fetched: 0, created: 0, autoLinked: 0 };
-  }
+  if (!adapter) return { ...EMPTY_RESULT };
 
   const now = options.now ?? new Date();
   const accountIds = await jukuAccountIds(db);
+  const push = pushContextFromEnv(env);
+  const onMatched = options.onMatched ?? (async () => {});
+
+  const from = await resolveFrom(db, accountIds);
+  const to = toJstString(new Date(now.getTime() - TO_LAG_MS));
+  const counters = { created: 0, autoLinked: 0, rejected: 0, unmatched: 0 };
+  let fetched = 0;
 
   try {
-    // 固定幅の窓にしない: 障害が窓より長引くと、その間の結果が誰にも気づかれずに
-    // 欠落する (前回成功からの差分なら、復旧時にまとめて拾い直せる)
-    const records = await adapter.listByDateRange({
-      from: await resolveFrom(db, accountIds),
-      to: toJstString(now),
-    });
-
-    // 取り込みは全件。自動紐づけの判断だけを LINE userId ごとに集約する
-    const rows: Array<{ id: string; external_id: string; taken_at: string | null;
-                        line_user_id: string | null; application_id: string | null;
-                        archived: number }> = [];
-    let created = 0;
-
-    for (const record of records) {
-      const { row, created: isNew } = await upsertJukuDiagnosisResult(db, {
-        externalId: record.externalId,
-        lineUserId: record.lineUserId,
-        takenAt: record.takenAt,
-        payload: record.payload === undefined ? null : JSON.stringify(record.payload),
+    let cursor: string | null = null;
+    do {
+      const page: JukuDiagnosisPage = await adapter.listByRange({
+        from,
+        to,
+        cursor,
+        limit: PAGE_LIMIT,
       });
-      if (isNew) created += 1;
-      rows.push(row);
-    }
-
-    // 受信順に処理すると「古い結果が後から届いて現在診断になる」ため、
-    // 人ごとに実施日時の降順で並べ、**最新の 1 件だけ**を自動紐づけの候補にする
-    const byUser = new Map<string, typeof rows>();
-    for (const row of rows) {
-      // 既に紐づいている・対象外処分済みの結果には触らない (人の判断を上書きしない)
-      if (row.application_id || row.archived === 1 || !row.line_user_id) continue;
-      const list = byUser.get(row.line_user_id) ?? [];
-      list.push(row);
-      byUser.set(row.line_user_id, list);
-    }
-
-    let autoLinked = 0;
-    for (const [lineUserId, list] of byUser) {
-      // 実施日時が読めない結果は最新判定の候補から外す。NaN を比較に混ぜると
-      // Array.sort の結果が未規定になり、受信順で「最新」が決まってしまう。
-      // 日時不明の結果は現在診断にせず未突合のまま残し、UC5 の手動突合へ回す
-      const dated = list
-        .map((row) => ({ row, at: row.taken_at ? Date.parse(row.taken_at) : Number.NaN }))
-        .filter((entry) => !Number.isNaN(entry.at));
-      if (dated.length === 0) continue;
-
-      // 同時刻は id で決定的に割る (実行ごとに選ばれる結果が変わらないように)
-      dated.sort((a, b) => b.at - a.at || a.row.id.localeCompare(b.row.id));
-      const latest = dated[0].row;
-
-      const target = await findJukuAutoLinkTarget(db, lineUserId);
-      if (!target) continue;
-
-      // 人が解除した組み合わせは自動で戻さない。最新が解除済みなら**この人は
-      // 触らない** — 次に新しい結果を代わりに付けると、解除の判断が結局
-      // 上書きされ、古い結果が現在診断に居座る。
-      // この人の結果は未突合のまま残るので、担当者が /juku/links (UC5) で
-      // 手動で突合する運用になる
-      if (
-        await wasJukuDiagnosisManuallyUnlinked(db, {
-          diagnosisId: latest.id,
-          applicationId: target.applicationId,
-        })
-      ) {
-        continue;
+      fetched += page.items.length;
+      for (const item of page.items) {
+        await ingestEnvelope(db, item, push, counters, onMatched);
       }
-
-      // 既に現在診断がある応募は自動で差し替えない (差し替えは手動 + 警告のみ)。
-      // expectedCurrentDiagnosisId=null がその CAS になる
-      const { linked } = await linkJukuDiagnosis(db, {
-        diagnosisId: latest.id,
-        applicationId: target.applicationId,
-        linkKind: 'auto',
-        expectedCurrentDiagnosisId: null,
-        actor: SYSTEM_ACTOR,
-        snapshot: { externalId: latest.external_id, takenAt: latest.taken_at },
-      });
-      if (linked) {
-        autoLinked += 1;
-        await attachDiagnosisTag(db, target.applicationId, pushContextFromEnv(env));
-      }
-    }
-
-    await recordSyncStatus(db, { lastSuccessAt: toJstString(now), lastError: null });
-    return { skipped: false, fetched: records.length, created, autoLinked };
+      cursor = page.nextCursor;
+    } while (cursor);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // lastSuccessAt は据え置く: 次回の取得窓が前回成功起点のままなら、
-    // 障害中に実施された結果も復旧時に拾える
-    await recordSyncStatus(db, { lastErrorAt: toJstString(now), lastError: message });
+    const retryable = err instanceof JukuDiagnosisFetchError ? err.retryable : true;
+    // **チェックポイントは進めない** — 部分取得は破棄し、次回同じ窓を再照会する
+    await recordSyncStatus(db, {
+      lastErrorAt: toJstString(now),
+      lastError: message,
+      lastErrorRetryable: retryable,
+    });
     throw err;
   }
+
+  await recordSyncStatus(db, {
+    lastQueriedTo: to,
+    lastSuccessAt: toJstString(now),
+    lastError: null,
+    lastErrorRetryable: null,
+  });
+  return { skipped: false, fetched, ...counters };
+}
+
+// ─── C6a: 突合成立時の結果 URL 送信 (§11-6) ──────────────────────────────────
+
+export interface JukuDiagnosisPushDeps {
+  accessTokenFor(lineAccountId: string): Promise<string>;
+}
+
+const RESULT_URL_MESSAGE = (url: string) =>
+  `診断結果の詳細版が閲覧できるようになりました。\n以下のリンクからご覧ください。\n${url}`;
+
+/**
+ * 結果 URL の本人送信を 1 件。claim → push → resolve の 1 回性は claim CAS が担保する。
+ *
+ * **送信直前に本人一致を再確認する** (§11-6): 結果の `line_user_id` == 応募の現在の
+ * `line_user_id`。不一致は送信せず整合記録へ — 紐づけ訂正後に旧アカウントへ結果 URL を
+ * 送ってしまう事故を止める。claim もしない (恒久条件なので attempts を消費させない)。
+ */
+export async function sendJukuDiagnosisResultUrl(
+  db: D1Database,
+  target: JukuDiagnosisResultUrlTarget,
+  deps: JukuDiagnosisPushDeps,
+): Promise<'sent' | 'failed' | 'skipped'> {
+  if (
+    !target.application_line_user_id ||
+    target.application_line_user_id !== target.line_user_id
+  ) {
+    await setJukuDiagnosisIntegrityError(db, target.id, 'result_url_send_line_user_id_mismatch');
+    return 'skipped';
+  }
+
+  if (!(await claimJukuDiagnosisResultUrlSend(db, target.id))) return 'skipped';
+
+  try {
+    const { LineClient } = await import('@line-crm/line-sdk');
+    const { buildMessage } = await import('./step-delivery.js');
+    const accessToken = await deps.accessTokenFor(target.line_account_id);
+    await new LineClient(accessToken).pushMessage(target.application_line_user_id, [
+      buildMessage('text', RESULT_URL_MESSAGE(target.result_url)),
+    ]);
+  } catch (err) {
+    // push 未達の失敗は再送安全。上限 5 回で停止して管理画面へ (判断 #12)
+    console.error('juku-diagnosis C6a push failed:', err);
+    await resolveJukuDiagnosisResultUrlSend(db, target.id, 'failed');
+    return 'failed';
+  }
+
+  await resolveJukuDiagnosisResultUrlSend(db, target.id, 'sent');
+  return 'sent';
+}
+
+/** 突合成立時の inline push (最適化)。欠けても毎分 runner が完遂を保証する */
+export async function sendJukuDiagnosisResultUrlFor(
+  db: D1Database,
+  diagnosisId: string,
+  deps: JukuDiagnosisPushDeps,
+): Promise<'sent' | 'failed' | 'skipped'> {
+  const target = await getJukuDiagnosisResultUrlTarget(db, diagnosisId);
+  if (!target) return 'skipped';
+  return sendJukuDiagnosisResultUrl(db, target, deps);
+}
+
+export interface JukuDiagnosisResultUrlRunResult {
+  sent: number;
+  failed: number;
+  skipped: number;
+  budgetDeferred: number;
+}
+
+/**
+ * C6a の毎分 runner (§11-6 — 走行場所は決済ブロック。6h の診断同期 tick では
+ * 配信が遅すぎる)。対象は `state IS NULL` (claim 前停止の回収) と
+ * `failed`(attempts<5) の両方 — db 層の述語が唯一の正。
+ */
+export async function runJukuDiagnosisResultUrlSend(
+  db: D1Database,
+  deps: JukuDiagnosisPushDeps,
+  options: { limit?: number; budget?: { remaining: number; consume(n: number): void } } = {},
+): Promise<JukuDiagnosisResultUrlRunResult> {
+  const limit = options.limit ?? 5;
+  const budget = options.budget;
+  const result: JukuDiagnosisResultUrlRunResult = {
+    sent: 0,
+    failed: 0,
+    skipped: 0,
+    budgetDeferred: 0,
+  };
+
+  const targets = await listJukuDiagnosisResultUrlTargets(db, limit);
+  for (const target of targets) {
+    if (budget && budget.remaining < RESULT_URL_SEND_COST) {
+      result.budgetDeferred += 1;
+      continue;
+    }
+    budget?.consume(RESULT_URL_SEND_COST);
+    const outcome = await sendJukuDiagnosisResultUrl(db, target, deps);
+    result[outcome] += 1;
+  }
+
+  if (result.budgetDeferred > 0) {
+    console.warn(`[juku-diagnosis-c6a] budget deferred=${result.budgetDeferred}`);
+  }
+  return result;
+}
+
+/** 1 件あたりの概算文数 (claim + push + resolve)。§9 の共有予算から消費する */
+const RESULT_URL_SEND_COST = 3;
+
+/**
+ * オンデマンド個別照会 (§11-5 — 窓の制約なし)。選考ビュー表示・手動更新・
+ * 「今すぐ同期」から呼ぶ。定期取得のチェックポイントには触らない。
+ */
+export async function syncJukuDiagnosisForLineUser(
+  db: D1Database,
+  env: unknown,
+  lineUserId: string,
+  options: {
+    adapter?: JukuDiagnosisAdapter | null;
+    onMatched?: (row: JukuDiagnosisRow, envelope: JukuDiagnosisEnvelope) => Promise<void>;
+  } = {},
+): Promise<JukuDiagnosisSyncResult> {
+  const adapter =
+    options.adapter !== undefined ? options.adapter : resolveJukuDiagnosisAdapter(env);
+  if (!adapter) return { ...EMPTY_RESULT };
+
+  const push = pushContextFromEnv(env);
+  const onMatched = options.onMatched ?? (async () => {});
+  const counters = { created: 0, autoLinked: 0, rejected: 0, unmatched: 0 };
+
+  const items = await adapter.fetchByLineUserId(lineUserId);
+  for (const item of items) {
+    await ingestEnvelope(db, item, push, counters, onMatched);
+  }
+
+  return { skipped: false, fetched: items.length, ...counters };
 }

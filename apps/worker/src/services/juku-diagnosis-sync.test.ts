@@ -1,10 +1,14 @@
 import { describe, expect, test, beforeEach, vi } from 'vitest';
 
-// 診断取り込み adapter (M4 / §7 判断 #5) の検証。I/F は合意待ちなので、
-// 検証の主眼は「未開通の間、何も触らない」こと:
-//   - account_settings に juku_diagnosis_sync_status を作らない
-//     (キーが存在すると一覧が「連携停止中」の帯を出す — §2.3)
-//   - DB の読み書きを一切行わない
+// =============================================================================
+// 診断取り込みの docs/50 v3 適合 (§11) の検証:
+//   - 未開通 (env 未設定) の間は何も触らない — sync_status キーを作らない
+//   - 取得窓とチェックポイント: 保存するのは照会した `to`・全ページ完走時のみ
+//   - 封筒検証で弾いた受信は行を作らず intake_errors に積む
+//   - 突合は jukuApplicationId 完全一致 + 応募の現在 line_user_id 照合
+//   - 再受診の最新選択 (takenAt 逆転・tie) と、古い後着の過去受診直接紐づけ
+//   - `診断_受診済み` タグの回帰 (新突合経路 + superseded 直接紐づけの両方)
+// =============================================================================
 
 interface DiagnosisRow {
   id: string;
@@ -13,27 +17,33 @@ interface DiagnosisRow {
   application_id: string | null;
   line_user_id: string | null;
   archived: number;
+  superseded: number;
 }
 
 const state = {
-  upserts: [] as Array<{ externalId: string; payload: string | null }>,
+  saves: [] as Array<Record<string, unknown>>,
   rows: new Map<string, DiagnosisRow>(),
-  autoLinkTargets: new Map<string, { applicationId: string }>(),
-  links: [] as Array<Record<string, unknown>>,
+  /** applicationId → 現在診断 */
+  currentByApplication: new Map<string, DiagnosisRow>(),
+  applications: new Map<string, { id: string; friend_id: string | null }>(),
+  friends: new Map<string, { id: string; line_user_id: string | null }>(),
   manuallyUnlinked: new Set<string>(),
-  settingReads: [] as string[],
-  /** account_settings に保存済みの連携状態 (取得窓の起点) */
+  links: [] as Array<Record<string, unknown>>,
+  pastLinks: [] as Array<Record<string, unknown>>,
+  intakeErrors: [] as Array<{ reason: string; envelopeSummary?: string | null }>,
+  integrityErrors: [] as Array<{ id: string; error: string | null }>,
   storedStatus: null as string | null,
-  /** sync が直接書く SQL (連携状態の CAS) */
   writes: [] as Array<{ sql: string; params: unknown[] }>,
-  /** CAS を 1 回だけ 0 行にして競合を再現する */
-  failNextCas: false,
-  ranges: [] as Array<{ from: string; to: string }>,
-  /** applicationId → friend_id (機械導出タグの付与先解決に使う) */
-  applicationFriends: new Map<string, string | null>(),
+  settingReads: [] as string[],
+  // C6a
+  claims: [] as string[],
+  claimResult: true,
+  resolves: [] as Array<{ id: string; result: string }>,
+  pushes: [] as Array<{ to: string; text: string }>,
+  pushFails: false,
+  urlTargets: [] as Array<Record<string, unknown>>,
 };
 
-/** 開通後の経路で使う DB。連携状態の書き込みを記録する */
 const recordingDb = {
   prepare: (sql: string) => ({
     bind: (...params: unknown[]) => ({
@@ -41,10 +51,6 @@ const recordingDb = {
       all: async () => ({ results: [] }),
       run: async () => {
         state.writes.push({ sql, params });
-        if (state.failNextCas) {
-          state.failNextCas = false;
-          return { meta: { changes: 0 } };
-        }
         return { meta: { changes: 1 } };
       },
     }),
@@ -63,36 +69,34 @@ vi.mock('@line-crm/db', async (importOriginal) => {
     ...actual,
     getJukuFormSettingsList: vi.fn(async () => [
       { form_id: 'form-1', line_account_id: 'acc-1', cohort: '202610', round: 1, is_open: 1 },
-      { form_id: 'form-2', line_account_id: 'acc-1', cohort: '202610', round: 2, is_open: 1 },
     ]),
     getAccountSetting: vi.fn(async (_db: unknown, _accountId: string, key: string) => {
       state.settingReads.push(key);
       return state.storedStatus;
     }),
-    upsertJukuDiagnosisResult: vi.fn(
-      async (
-        _db: unknown,
-        input: {
-          externalId: string;
-          lineUserId: string | null;
-          takenAt: string | null;
-          payload: string | null;
-        },
-      ) => {
-        state.upserts.push({ externalId: input.externalId, payload: input.payload });
-        const row = state.rows.get(input.externalId) ?? {
-          id: `diag-${input.externalId}`,
-          external_id: input.externalId,
-          taken_at: input.takenAt,
-          application_id: null,
-          line_user_id: input.lineUserId,
-          archived: 0,
-        };
-        return { row, created: !state.rows.has(input.externalId) };
-      },
+    saveJukuDiagnosisSnapshot: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
+      state.saves.push(input);
+      const externalId = input.externalId as string;
+      const existing = state.rows.get(externalId);
+      const row: DiagnosisRow = existing ?? {
+        id: `diag-${externalId}`,
+        external_id: externalId,
+        taken_at: (input.takenAt as string | null) ?? null,
+        application_id: null,
+        line_user_id: (input.lineUserId as string | null) ?? null,
+        archived: 0,
+        superseded: 0,
+      };
+      state.rows.set(externalId, row);
+      return { row, created: !existing, contentChanged: false };
+    }),
+    getJukuApplicationById: vi.fn(
+      async (_db: unknown, id: string) => state.applications.get(id) ?? null,
     ),
-    findJukuAutoLinkTarget: vi.fn(
-      async (_db: unknown, lineUserId: string) => state.autoLinkTargets.get(lineUserId) ?? null,
+    getFriendById: vi.fn(async (_db: unknown, id: string) => state.friends.get(id) ?? null),
+    getCurrentJukuDiagnosisForApplication: vi.fn(
+      async (_db: unknown, applicationId: string) =>
+        state.currentByApplication.get(applicationId) ?? null,
     ),
     wasJukuDiagnosisManuallyUnlinked: vi.fn(
       async (_db: unknown, input: { diagnosisId: string; applicationId: string }) =>
@@ -100,17 +104,52 @@ vi.mock('@line-crm/db', async (importOriginal) => {
     ),
     linkJukuDiagnosis: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
       state.links.push(input);
-      return { linked: true, supersededCount: 0 };
+      return { linked: true, supersededCount: input.expectedCurrentDiagnosisId ? 1 : 0 };
     }),
-    getJukuApplicationById: vi.fn(async (_db: unknown, id: string) => {
-      if (!state.applicationFriends.has(id)) return null;
-      return { id, friend_id: state.applicationFriends.get(id) ?? null };
+    linkJukuDiagnosisAsPast: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
+      state.pastLinks.push(input);
+      return { linked: true };
     }),
+    recordJukuDiagnosisIntakeError: vi.fn(
+      async (_db: unknown, input: { reason: string; envelopeSummary?: string | null }) => {
+        state.intakeErrors.push(input);
+      },
+    ),
+    setJukuDiagnosisIntegrityError: vi.fn(
+      async (_db: unknown, id: string, error: string | null) => {
+        state.integrityErrors.push({ id, error });
+      },
+    ),
     ensureTagByName: vi.fn(async (_db: unknown, name: string) => `tag:${name}`),
+    listJukuDiagnosisResultUrlTargets: vi.fn(async () => state.urlTargets),
+    getJukuDiagnosisResultUrlTarget: vi.fn(
+      async (_db: unknown, id: string) => state.urlTargets.find((t) => t.id === id) ?? null,
+    ),
+    claimJukuDiagnosisResultUrlSend: vi.fn(async (_db: unknown, id: string) => {
+      state.claims.push(id);
+      return state.claimResult;
+    }),
+    resolveJukuDiagnosisResultUrlSend: vi.fn(
+      async (_db: unknown, id: string, result: string) => {
+        state.resolves.push({ id, result });
+      },
+    ),
   };
 });
 
-// 名前導出は本物を使い、付与だけ差し替える (juku-routes.test.ts と同じ方針)
+vi.mock('@line-crm/line-sdk', () => ({
+  LineClient: class {
+    async pushMessage(to: string, messages: Array<{ text: string }>) {
+      if (state.pushFails) throw new Error('LINE API error');
+      state.pushes.push({ to, text: messages[0]!.text });
+    }
+  },
+}));
+
+vi.mock('./step-delivery.js', () => ({
+  buildMessage: (_type: string, content: string) => ({ type: 'text', text: content }),
+}));
+
 const attachFunnelTagMock = vi.fn(async (..._args: unknown[]) => ({ added: true }));
 vi.mock('./juku-funnel-tags.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./juku-funnel-tags.js')>();
@@ -120,364 +159,610 @@ vi.mock('./juku-funnel-tags.js', async (importOriginal) => {
   };
 });
 
-const { resolveJukuDiagnosisAdapter, syncJukuDiagnosis } = await import('./juku-diagnosis-sync.js');
-import type { JukuDiagnosisAdapter, JukuDiagnosisRecord } from './juku-diagnosis-sync.js';
+const {
+  isNewerSnapshot,
+  resolveJukuDiagnosisAdapter,
+  runJukuDiagnosisResultUrlSend,
+  sendJukuDiagnosisResultUrl,
+  syncJukuDiagnosis,
+  syncJukuDiagnosisForLineUser,
+  validateJukuDiagnosisEnvelope,
+} = await import('./juku-diagnosis-sync.js');
 
-/** DB に触れたら即座に落ちるスタブ (未開通時の no-op の検証に使う) */
-const forbiddenDb = {
-  prepare: () => {
-    throw new Error('未開通の sync が DB に触れた');
-  },
-  batch: () => {
-    throw new Error('未開通の sync が DB に触れた');
-  },
-} as unknown as D1Database;
+const NOW = new Date('2026-08-20T10:00:00.000+09:00');
+const EXT_1 = '11111111-1111-4111-8111-111111111111';
+const EXT_2 = '22222222-2222-4222-8222-222222222222';
 
-function record(overrides: Partial<JukuDiagnosisRecord> = {}): JukuDiagnosisRecord {
+function envelope(overrides: Record<string, unknown> = {}) {
   return {
-    externalId: 'ext-1',
+    externalId: EXT_1,
     lineUserId: 'U1',
+    jukuApplicationId: 'app-1',
+    cohort: '202610',
     takenAt: '2026-08-14T21:03:00.000+09:00',
+    schemaVersion: 2,
+    engineVersion: 'engine-1',
+    datasetVersion: 'dataset-1',
+    respondentDisplayName: '山田 花子',
+    childGender: 'girl',
+    resultUrl: 'https://diagnosis.example.test/r/abc',
     payload: { typeName: '【きつね一家】' },
     ...overrides,
   };
 }
 
-function adapterOf(records: JukuDiagnosisRecord[]): JukuDiagnosisAdapter {
+interface RangeInput {
+  from: string;
+  to: string;
+  cursor?: string | null;
+  limit?: number;
+}
+
+/** 空ページ。mock.calls から引数を読むために引数付きで型を固定する */
+const emptyPage = () => ({ items: [] as unknown[], nextCursor: null as string | null });
+
+/** 1 ページで返す adapter */
+function singlePageAdapter(items: unknown[]) {
   return {
-    fetchByUserId: async () => records[0] ?? null,
-    listByDateRange: async (range) => {
-      state.ranges.push(range);
-      return records;
-    },
+    listByRange: vi.fn(async (_input: RangeInput) => ({
+      items,
+      nextCursor: null as string | null,
+    })),
+    fetchByLineUserId: vi.fn(async (_lineUserId: string) => items),
   };
 }
 
 beforeEach(() => {
-  state.upserts = [];
+  state.saves = [];
   state.rows = new Map();
-  state.autoLinkTargets = new Map();
-  state.links = [];
+  state.currentByApplication = new Map();
+  state.applications = new Map([['app-1', { id: 'app-1', friend_id: 'friend-1' }]]);
+  state.friends = new Map([['friend-1', { id: 'friend-1', line_user_id: 'U1' }]]);
   state.manuallyUnlinked = new Set();
-  state.settingReads = [];
+  state.links = [];
+  state.pastLinks = [];
+  state.intakeErrors = [];
+  state.integrityErrors = [];
   state.storedStatus = null;
   state.writes = [];
-  state.failNextCas = false;
-  state.ranges = [];
-  state.applicationFriends = new Map();
+  state.settingReads = [];
   attachFunnelTagMock.mockClear();
   attachFunnelTagMock.mockImplementation(async () => ({ added: true }));
+  state.claims = [];
+  state.claimResult = true;
+  state.resolves = [];
+  state.pushes = [];
+  state.pushFails = false;
+  state.urlTargets = [];
 });
 
-describe('resolveJukuDiagnosisAdapter', () => {
-  test('I/F 合意前は adapter を返さないべき (取り込み経路なし)', () => {
-    // Act
-    const adapter = resolveJukuDiagnosisAdapter({ DB: forbiddenDb });
+// ─── 未開通 ──────────────────────────────────────────────────────────────────
 
-    // Assert
-    expect(adapter).toBeNull();
+describe('resolveJukuDiagnosisAdapter', () => {
+  test('URL / TOKEN が未設定なら null (現行の no-op 縮退を維持)', () => {
+    expect(resolveJukuDiagnosisAdapter({})).toBeNull();
+    expect(resolveJukuDiagnosisAdapter({ DIAGNOSIS_RESULTS_URL: 'https://x.test' })).toBeNull();
+    expect(resolveJukuDiagnosisAdapter({ DIAGNOSIS_RESULTS_TOKEN: 't' })).toBeNull();
+  });
+
+  test('両方揃えば adapter を返す', () => {
+    const adapter = resolveJukuDiagnosisAdapter({
+      DIAGNOSIS_RESULTS_URL: 'https://diagnosis.example.test/api/integrations/juku/results',
+      DIAGNOSIS_RESULTS_TOKEN: 'token',
+    });
+    expect(adapter).not.toBeNull();
   });
 });
 
-describe('syncJukuDiagnosis (未開通)', () => {
-  test('adapter が無いときは DB も連携状態キーも触らずに skipped を返すべき', async () => {
-    // Act
-    const result = await syncJukuDiagnosis(forbiddenDb, {});
+describe('syncJukuDiagnosis — 未開通', () => {
+  test('adapter が無ければ DB も account_settings も触らない', async () => {
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW });
 
-    // Assert
-    expect(result).toEqual({ skipped: true, fetched: 0, created: 0, autoLinked: 0 });
-    // キーを作ると 24 時間後に全画面が「連携停止しています」を出す (§2.3)
+    expect(result.skipped).toBe(true);
     expect(state.writes).toHaveLength(0);
     expect(state.settingReads).toHaveLength(0);
   });
 });
 
-describe('syncJukuDiagnosis (開通後)', () => {
-  test('取り込んだ結果を保存し、連携成功を記録すべき', async () => {
-    // Arrange
-    const adapter = adapterOf([record()]);
+// ─── 封筒検証 (§11-6) ────────────────────────────────────────────────────────
 
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-    // Assert
-    expect(result.skipped).toBe(false);
-    expect(result.fetched).toBe(1);
-    expect(result.created).toBe(1);
-    expect(state.upserts[0].payload).toBe('{"typeName":"【きつね一家】"}');
-    const saved = lastStatusWrite();
-    expect(saved?.lastSuccessAt).toBeTruthy();
-    expect(saved?.lastError).toBeNull();
+describe('validateJukuDiagnosisEnvelope', () => {
+  test('正常な封筒は通す', () => {
+    expect(validateJukuDiagnosisEnvelope(envelope()).ok).toBe(true);
   });
 
-  test('有効応募が 1 件の友だちの結果だけを自動紐づけすべき', async () => {
-    // Arrange
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    const adapter = adapterOf([
-      record({ externalId: 'ext-1', lineUserId: 'U1' }),
-      // 有効応募が複数 / 応募なし = 候補が返らない → 未突合のまま残す
-      record({ externalId: 'ext-2', lineUserId: 'U2' }),
+  test.each([
+    ['externalId が UUID でない', { externalId: 'not-a-uuid' }, 'external_id_not_uuid'],
+    ['lineUserId 欠落', { lineUserId: '' }, 'line_user_id_missing'],
+    ['jukuApplicationId 欠落', { jukuApplicationId: undefined }, 'juku_application_id_missing'],
+    ['cohort 欠落', { cohort: '' }, 'cohort_missing'],
+    ['schemaVersion が 3', { schemaVersion: 3 }, 'schema_version_mismatch'],
+    ['schemaVersion 欠落', { schemaVersion: undefined }, 'schema_version_mismatch'],
+    ['takenAt がパース不能', { takenAt: 'いつか' }, 'taken_at_unparsable'],
+    ['engineVersion 欠落', { engineVersion: undefined }, 'engine_version_missing'],
+    ['datasetVersion 欠落', { datasetVersion: undefined }, 'dataset_version_missing'],
+    [
+      'respondentDisplayName 欠落',
+      { respondentDisplayName: undefined },
+      'respondent_display_name_missing',
+    ],
+    ['resultUrl が URL でない', { resultUrl: 'javascript:alert(1)' }, 'result_url_invalid'],
+    ['childGender が値域外', { childGender: 'other' }, 'child_gender_out_of_range'],
+  ])('%s は弾く', (_label, overrides, reason) => {
+    const result = validateJukuDiagnosisEnvelope(envelope(overrides));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe(reason);
+  });
+
+  test('childGender は省略できる (存在ではなく値域の検証)', () => {
+    expect(validateJukuDiagnosisEnvelope(envelope({ childGender: undefined })).ok).toBe(true);
+  });
+
+  test('要約に payload 本文と受診者名を含めない', () => {
+    const result = validateJukuDiagnosisEnvelope(envelope({ schemaVersion: 3 }));
+    if (result.ok) throw new Error('expected failure');
+    expect(result.summary).not.toContain('きつね');
+    expect(result.summary).not.toContain('山田');
+  });
+});
+
+describe('syncJukuDiagnosis — 封筒不備', () => {
+  test('不備の封筒は行を作らず intake_errors に積む', async () => {
+    const adapter = singlePageAdapter([envelope({ schemaVersion: 3 })]);
+
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(result.rejected).toBe(1);
+    expect(state.saves).toHaveLength(0);
+    expect(state.intakeErrors[0]?.reason).toBe('schema_version_mismatch');
+  });
+
+  test('不備が混じっても正常な封筒の取り込みは止まらない', async () => {
+    const adapter = singlePageAdapter([
+      envelope({ externalId: 'bad' }),
+      envelope({ externalId: EXT_2 }),
     ]);
 
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
 
-    // Assert
+    expect(result.rejected).toBe(1);
+    expect(result.created).toBe(1);
     expect(result.autoLinked).toBe(1);
-    expect(state.links).toHaveLength(1);
+  });
+});
+
+// ─── 突合 (§11-2) ────────────────────────────────────────────────────────────
+
+describe('syncJukuDiagnosis — 突合', () => {
+  test('jukuApplicationId 完全一致 + lineUserId 照合で自動紐づけする', async () => {
+    const adapter = singlePageAdapter([envelope()]);
+
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(result.autoLinked).toBe(1);
     expect(state.links[0]).toMatchObject({
-      diagnosisId: 'diag-ext-1',
       applicationId: 'app-1',
       linkKind: 'auto',
-      // 既に現在診断がある応募を自動で差し替えない CAS
       expectedCurrentDiagnosisId: null,
-      actor: { actorStaffId: null, actorName: 'system' },
     });
+    // 封筒の原文は突合成立時も保存する
+    expect(state.saves[0]).toMatchObject({ envelopeApplicationId: 'app-1' });
   });
 
-  describe('機械導出タグの付与 (ファネル実装要件定義書 §5.3)', () => {
-    test('自動紐づけ成功 (linked=true) 時に診断_受診済みを付与すべき', async () => {
-      // Arrange
-      state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-      state.applicationFriends.set('app-1', 'friend-1');
-      const adapter = adapterOf([record({ externalId: 'ext-1', lineUserId: 'U1' })]);
+  test('応募が存在しなければ紐づけず整合記録に載せる', async () => {
+    const adapter = singlePageAdapter([envelope({ jukuApplicationId: 'app-unknown' })]);
 
-      // Act
-      const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
 
-      // Assert
-      expect(result.autoLinked).toBe(1);
-      // 第 4 引数は push context (手動紐づけ経路と挙動を揃えるため常に渡す —
-      // env から取り出せなければ undefined になり、attachFunnelTag は push なしで進む)
-      expect(attachFunnelTagMock).toHaveBeenCalledWith(
-        expect.anything(),
-        'friend-1',
-        'tag:診断_受診済み',
-        expect.anything(),
-      );
-    });
-
-    test('紐づけが起きなければタグも付与しないべき', async () => {
-      // Arrange — findJukuAutoLinkTarget が候補なし (自動紐づけの対象外)
-      state.applicationFriends.set('app-1', 'friend-1');
-      const adapter = adapterOf([record({ externalId: 'ext-1', lineUserId: 'U1' })]);
-
-      // Act
-      await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-      // Assert
-      expect(attachFunnelTagMock).not.toHaveBeenCalled();
-    });
-
-    test('タグ付与が失敗しても sync 自体は成功しチェックポイントを更新すべき', async () => {
-      // Arrange — タグの完遂は pending 台帳 + 自己修復が保証するので、同期を
-      // 巻き戻すと紐づけ済みの結果を毎回取り直すことになる
-      state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-      state.applicationFriends.set('app-1', 'friend-1');
-      attachFunnelTagMock.mockImplementation(async () => {
-        throw new Error('tag attach failed');
-      });
-      const adapter = adapterOf([record({ externalId: 'ext-1', lineUserId: 'U1' })]);
-
-      // Act
-      const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-      // Assert
-      expect(result.autoLinked).toBe(1);
-      const saved = lastStatusWrite();
-      expect(saved?.lastSuccessAt).toBeTruthy();
-      expect(saved?.lastError).toBeNull();
-    });
+    expect(result.unmatched).toBe(1);
+    expect(state.links).toHaveLength(0);
+    expect(state.integrityErrors[0]).toMatchObject({ error: 'application_not_found' });
+    // 行は保存する (発生自体が異常の信号なので消さない)
+    expect(state.saves[0]).toMatchObject({ envelopeApplicationId: 'app-unknown' });
   });
 
-  test('同じ人の結果が複数あれば実施日時が最新の 1 件だけを紐づけるべき', async () => {
-    // Arrange — 受信順に処理すると古い結果が現在診断になる
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    const adapter = adapterOf([
-      record({ externalId: 'ext-old', takenAt: '2026-08-01T10:00:00.000+09:00' }),
-      record({ externalId: 'ext-new', takenAt: '2026-08-14T21:03:00.000+09:00' }),
-      record({ externalId: 'ext-mid', takenAt: '2026-08-07T12:00:00.000+09:00' }),
-    ]);
+  test('応募の現在 line_user_id と食い違えば紐づけない (越境防止)', async () => {
+    state.friends.set('friend-1', { id: 'friend-1', line_user_id: 'U-changed' });
+    const adapter = singlePageAdapter([envelope()]);
 
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
 
-    // Assert — 取り込みは全件、紐づけは最新のみ
-    expect(state.upserts).toHaveLength(3);
-    expect(result.autoLinked).toBe(1);
-    expect(state.links.map((l) => l.diagnosisId)).toEqual(['diag-ext-new']);
+    expect(result.unmatched).toBe(1);
+    expect(state.links).toHaveLength(0);
+    expect(state.integrityErrors[0]).toMatchObject({ error: 'line_user_id_mismatch' });
   });
 
-  test('実施日時が読めない結果は最新判定から除外すべき', async () => {
-    // Arrange — NaN を比較に混ぜると sort の結果が未規定になり受信順に依存する
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    const adapter = adapterOf([
-      record({ externalId: 'ext-null', takenAt: null }),
-      record({ externalId: 'ext-bad', takenAt: 'not-a-date' }),
-      record({ externalId: 'ext-old', takenAt: '2026-08-01T10:00:00.000+09:00' }),
-      record({ externalId: 'ext-new', takenAt: '2026-08-14T21:03:00.000+09:00' }),
-    ]);
+  test('friend 未紐づけの応募には自動紐づけしない', async () => {
+    state.applications.set('app-1', { id: 'app-1', friend_id: null });
+    const adapter = singlePageAdapter([envelope()]);
 
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
 
-    // Assert — 取り込みは全件、紐づけは日時が読める中の最新
-    expect(state.upserts).toHaveLength(4);
-    expect(result.autoLinked).toBe(1);
-    expect(state.links.map((l) => l.diagnosisId)).toEqual(['diag-ext-new']);
+    expect(result.unmatched).toBe(1);
+    expect(state.integrityErrors[0]).toMatchObject({ error: 'line_user_id_mismatch' });
   });
 
-  test('実施日時が全件読めない人は自動紐づけしないべき', async () => {
-    // Arrange — 日時不明の結果を現在診断にしない (未突合のまま手動対応へ)
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    const adapter = adapterOf([
-      record({ externalId: 'ext-null', takenAt: null }),
-      record({ externalId: 'ext-bad', takenAt: 'not-a-date' }),
-    ]);
+  test('人が解除した組み合わせは自動で戻さない', async () => {
+    state.manuallyUnlinked.add(`diag-${EXT_1}:app-1`);
+    const adapter = singlePageAdapter([envelope()]);
 
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
 
-    // Assert
-    expect(state.upserts).toHaveLength(2);
     expect(result.autoLinked).toBe(0);
     expect(state.links).toHaveLength(0);
   });
 
-  test('同時刻の結果は実行のたびに選び直さない (決定的に割る)', async () => {
-    // Arrange
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    const sameTime = '2026-08-14T21:03:00.000+09:00';
-    const adapter = adapterOf([
-      record({ externalId: 'b', takenAt: sameTime }),
-      record({ externalId: 'a', takenAt: sameTime }),
-    ]);
-
-    // Act
-    await syncJukuDiagnosis(recordingDb, {}, { adapter });
-    const first = state.links.map((l) => l.diagnosisId);
-    state.links = [];
-    await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-    // Assert
-    expect(first).toEqual(['diag-a']);
-    expect(state.links.map((l) => l.diagnosisId)).toEqual(['diag-a']);
-  });
-
-  test('人が解除した組み合わせは自動で紐づけ直さないべき', async () => {
-    // Arrange
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    state.manuallyUnlinked.add('diag-ext-new:app-1');
-    const adapter = adapterOf([
-      record({ externalId: 'ext-old', takenAt: '2026-08-01T10:00:00.000+09:00' }),
-      record({ externalId: 'ext-new', takenAt: '2026-08-14T21:03:00.000+09:00' }),
-    ]);
-
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-    // Assert — 次に新しい結果で代替もしない (解除の判断が結局上書きされるため)
-    expect(result.autoLinked).toBe(0);
-    expect(state.links).toHaveLength(0);
-  });
-
-  test('既に紐づけ済み・対象外処分済みの結果には触れないべき', async () => {
-    // Arrange
-    state.rows.set('ext-linked', {
-      id: 'diag-linked',
-      external_id: 'ext-linked',
+  test('既に紐づいている結果には触らない', async () => {
+    state.rows.set(EXT_1, {
+      id: `diag-${EXT_1}`,
+      external_id: EXT_1,
       taken_at: '2026-08-14T21:03:00.000+09:00',
-      application_id: 'app-9',
+      application_id: 'app-1',
       line_user_id: 'U1',
       archived: 0,
+      superseded: 0,
     });
-    state.rows.set('ext-archived', {
-      id: 'diag-archived',
-      external_id: 'ext-archived',
+    const adapter = singlePageAdapter([envelope()]);
+
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(result.autoLinked).toBe(0);
+    expect(state.links).toHaveLength(0);
+  });
+
+  test('対象外処分済みの結果には触らない', async () => {
+    state.rows.set(EXT_1, {
+      id: `diag-${EXT_1}`,
+      external_id: EXT_1,
       taken_at: '2026-08-14T21:03:00.000+09:00',
       application_id: null,
       line_user_id: 'U1',
       archived: 1,
+      superseded: 0,
     });
-    state.autoLinkTargets.set('U1', { applicationId: 'app-1' });
-    const adapter = adapterOf([
-      record({ externalId: 'ext-linked' }),
-      record({ externalId: 'ext-archived' }),
-    ]);
+    const adapter = singlePageAdapter([envelope()]);
 
-    // Act
-    const result = await syncJukuDiagnosis(recordingDb, {}, { adapter });
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
 
-    // Assert
     expect(result.autoLinked).toBe(0);
     expect(state.links).toHaveLength(0);
   });
+});
 
-  test('取得窓は前回成功を起点にし、初回は全期間を取りに行くべき', async () => {
-    // Arrange — 固定 7 日窓だと、それより長い障害の間の結果が無音で欠ける
-    const adapter = adapterOf([]);
+// ─── 再受診の最新選択 (§11-3) ────────────────────────────────────────────────
 
-    // Act — 初回 (成功記録なし)
-    await syncJukuDiagnosis(recordingDb, {}, { adapter });
-    // 2 回目 (前回成功あり)
-    state.storedStatus = JSON.stringify({ lastSuccessAt: '2026-08-14T12:00:00.000+09:00' });
-    await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-    // Assert
-    expect(state.ranges[0].from).toBe('2020-01-01T00:00:00.000+09:00');
-    // 前回成功 − 1h の重複マージン
-    expect(state.ranges[1].from).toBe('2026-08-14T11:00:00.000+09:00');
+describe('isNewerSnapshot', () => {
+  test('takenAt が新しい方を新しいとする', () => {
+    expect(
+      isNewerSnapshot(
+        { takenAt: '2026-08-14T00:00:00.000+09:00', externalId: 'a' },
+        { takenAt: '2026-08-01T00:00:00.000+09:00', externalId: 'z' },
+      ),
+    ).toBe(true);
   });
 
-  test('連携状態の書き込みが競合したら読み直して 1 回やり直すべき', async () => {
-    // Arrange
-    state.failNextCas = true;
-    const adapter = adapterOf([]);
-
-    // Act
-    await syncJukuDiagnosis(recordingDb, {}, { adapter });
-
-    // Assert — CAS が 0 行だった分を読み直して書き直す
-    const statusWrites = state.writes.filter((w) => w.sql.includes('account_settings'));
-    expect(statusWrites.length).toBeGreaterThanOrEqual(2);
-    expect(statusWrites[0].sql).toContain('account_settings.value = ?');
+  test('古い後着は新しくない', () => {
+    expect(
+      isNewerSnapshot(
+        { takenAt: '2026-08-01T00:00:00.000+09:00', externalId: 'z' },
+        { takenAt: '2026-08-14T00:00:00.000+09:00', externalId: 'a' },
+      ),
+    ).toBe(false);
   });
 
-  test('取得に失敗したら連携エラーを記録して例外を投げるべき', async () => {
-    // Arrange
-    const adapter: JukuDiagnosisAdapter = {
-      fetchByUserId: async () => null,
-      listByDateRange: async () => {
-        throw new Error('diagnosis API unreachable');
-      },
+  test('同時刻は externalId 辞書順の大きい方を新しいとする (実行順に依存させない)', () => {
+    const at = '2026-08-14T00:00:00.000+09:00';
+    expect(isNewerSnapshot({ takenAt: at, externalId: 'b' }, { takenAt: at, externalId: 'a' })).toBe(
+      true,
+    );
+    expect(isNewerSnapshot({ takenAt: at, externalId: 'a' }, { takenAt: at, externalId: 'b' })).toBe(
+      false,
+    );
+  });
+
+  test('現在結果の日時が読めなければ後着を採る (壊れた行を current に残さない)', () => {
+    expect(
+      isNewerSnapshot(
+        { takenAt: '2026-08-14T00:00:00.000+09:00', externalId: 'a' },
+        { takenAt: null, externalId: 'z' },
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('syncJukuDiagnosis — 再受診', () => {
+  const current: DiagnosisRow = {
+    id: 'diag-current',
+    external_id: EXT_1,
+    taken_at: '2026-08-10T10:00:00.000+09:00',
+    application_id: 'app-1',
+    line_user_id: 'U1',
+    archived: 0,
+    superseded: 0,
+  };
+
+  test('新しい結果は自動差し替えする (旧は過去受診へ降格)', async () => {
+    state.currentByApplication.set('app-1', current);
+    const adapter = singlePageAdapter([
+      envelope({ externalId: EXT_2, takenAt: '2026-08-18T10:00:00.000+09:00' }),
+    ]);
+
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(result.autoLinked).toBe(1);
+    expect(state.links[0]).toMatchObject({ expectedCurrentDiagnosisId: 'diag-current' });
+    expect(state.pastLinks).toHaveLength(0);
+  });
+
+  test('current より古い後着は未突合に落とさず過去受診として紐づける', async () => {
+    state.currentByApplication.set('app-1', current);
+    const adapter = singlePageAdapter([
+      envelope({ externalId: EXT_2, takenAt: '2026-08-01T10:00:00.000+09:00' }),
+    ]);
+
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    // 未突合に落とすと当該 externalId の basis=result が none になり契約違反
+    expect(result.autoLinked).toBe(1);
+    expect(result.unmatched).toBe(0);
+    expect(state.pastLinks[0]).toMatchObject({ applicationId: 'app-1' });
+    expect(state.links).toHaveLength(0);
+  });
+});
+
+// ─── タグの回帰境界 (§17) ────────────────────────────────────────────────────
+
+describe('syncJukuDiagnosis — 診断_受診済みタグ', () => {
+  test('新突合経路で付与する', async () => {
+    const adapter = singlePageAdapter([envelope()]);
+
+    await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(attachFunnelTagMock).toHaveBeenCalledTimes(1);
+    expect(attachFunnelTagMock.mock.calls[0][2]).toBe('tag:診断_受診済み');
+  });
+
+  test('過去受診の直接紐づけでも付与する (タグは受診単位に依らない)', async () => {
+    state.currentByApplication.set('app-1', {
+      id: 'diag-current',
+      external_id: EXT_1,
+      taken_at: '2026-08-10T10:00:00.000+09:00',
+      application_id: 'app-1',
+      line_user_id: 'U1',
+      archived: 0,
+      superseded: 0,
+    });
+    const adapter = singlePageAdapter([
+      envelope({ externalId: EXT_2, takenAt: '2026-08-01T10:00:00.000+09:00' }),
+    ]);
+
+    await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(attachFunnelTagMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('タグ付与の失敗で同期を巻き戻さない', async () => {
+    attachFunnelTagMock.mockRejectedValueOnce(new Error('tag failed'));
+    const adapter = singlePageAdapter([envelope()]);
+
+    const result = await syncJukuDiagnosis(recordingDb, {}, { now: NOW, adapter });
+
+    expect(result.autoLinked).toBe(1);
+    expect(lastStatusWrite()).toMatchObject({ lastError: null });
+  });
+});
+
+// ─── 取得窓とチェックポイント (§11-5) ────────────────────────────────────────
+
+describe('syncJukuDiagnosis — 窓とチェックポイント', () => {
+  test('to は now − 60 秒・保存するのは照会した to', async () => {
+    const listByRange = vi.fn(async (_input: RangeInput) => emptyPage());
+
+    await syncJukuDiagnosis(
+      recordingDb,
+      {},
+      { now: NOW, adapter: { listByRange, fetchByLineUserId: vi.fn(async (_id: string) => [] as unknown[]) } },
+    );
+
+    const queriedTo = listByRange.mock.calls[0]![0].to;
+    expect(queriedTo).toBe('2026-08-20T09:59:00.000+09:00');
+    // now を保存すると重なり窓が契約より 1 分短くなる
+    expect(lastStatusWrite()).toMatchObject({ lastQueriedTo: queriedTo });
+  });
+
+  test('from は前回の to から 5 分戻す', async () => {
+    state.storedStatus = JSON.stringify({ lastQueriedTo: '2026-08-20T09:00:00.000+09:00' });
+    const listByRange = vi.fn(async (_input: RangeInput) => emptyPage());
+
+    await syncJukuDiagnosis(
+      recordingDb,
+      {},
+      { now: NOW, adapter: { listByRange, fetchByLineUserId: vi.fn(async (_id: string) => [] as unknown[]) } },
+    );
+
+    expect(listByRange.mock.calls[0]![0].from).toBe('2026-08-20T08:55:00.000+09:00');
+  });
+
+  test('nextCursor を辿り切るまで取得する', async () => {
+    const listByRange = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [envelope()], nextCursor: 'c1' })
+      .mockResolvedValueOnce({ items: [envelope({ externalId: EXT_2 })], nextCursor: null });
+
+    const result = await syncJukuDiagnosis(
+      recordingDb,
+      {},
+      { now: NOW, adapter: { listByRange, fetchByLineUserId: vi.fn(async (_id: string) => [] as unknown[]) } },
+    );
+
+    expect(result.fetched).toBe(2);
+    expect(listByRange.mock.calls[1]![0].cursor).toBe('c1');
+  });
+
+  test('ページング途中の失敗ではチェックポイントを進めない', async () => {
+    const listByRange = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [envelope()], nextCursor: 'c1' })
+      .mockRejectedValueOnce(new Error('boom'));
+
+    await expect(
+      syncJukuDiagnosis(
+        recordingDb,
+        {},
+        { now: NOW, adapter: { listByRange, fetchByLineUserId: vi.fn(async (_id: string) => [] as unknown[]) } },
+      ),
+    ).rejects.toThrow('boom');
+
+    // 保存すると未取得ページが恒久的に飛ぶ
+    const status = lastStatusWrite();
+    expect(status).not.toHaveProperty('lastQueriedTo');
+    expect(status).toMatchObject({ lastError: 'boom' });
+  });
+});
+
+// ─── オンデマンド照会 (§11-5) ────────────────────────────────────────────────
+
+describe('syncJukuDiagnosisForLineUser', () => {
+  test('窓の制約なしで取り込み、チェックポイントに触らない', async () => {
+    const adapter = singlePageAdapter([envelope()]);
+
+    const result = await syncJukuDiagnosisForLineUser(recordingDb, {}, 'U1', { adapter });
+
+    expect(result.autoLinked).toBe(1);
+    expect(lastStatusWrite()).toBeNull();
+  });
+
+  test('adapter 未開通なら何もしない', async () => {
+    const result = await syncJukuDiagnosisForLineUser(recordingDb, {}, 'U1');
+
+    expect(result.skipped).toBe(true);
+    expect(state.writes).toHaveLength(0);
+  });
+});
+
+// ─── C6a: 突合成立時の結果 URL 送信 (§11-6) ──────────────────────────────────
+
+describe('sendJukuDiagnosisResultUrl', () => {
+  const pushDeps = { accessTokenFor: async () => 'token' };
+
+  function target(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'diag-1',
+      application_id: 'app-1',
+      result_url: 'https://diagnosis.example.test/r/abc',
+      line_user_id: 'U1',
+      line_account_id: 'acc-1',
+      application_line_user_id: 'U1',
+      friend_id: 'friend-1',
+      ...overrides,
     };
+  }
 
-    // Act
-    const run = syncJukuDiagnosis(recordingDb, {}, { adapter });
+  test('本人へ結果 URL を push して sent にする', async () => {
+    const outcome = await sendJukuDiagnosisResultUrl(recordingDb, target(), pushDeps);
 
-    // Assert
-    await expect(run).rejects.toThrow('diagnosis API unreachable');
-    const saved = lastStatusWrite();
-    expect(saved?.lastError).toBe('diagnosis API unreachable');
-    expect(saved?.lastErrorAt).toBeTruthy();
+    expect(outcome).toBe('sent');
+    expect(state.pushes[0]!.to).toBe('U1');
+    expect(state.pushes[0]!.text).toContain('https://diagnosis.example.test/r/abc');
+    expect(state.resolves).toEqual([{ id: 'diag-1', result: 'sent' }]);
   });
 
-  test('失敗の記録は前回成功を消さないべき (障害中の結果を取りこぼさない)', async () => {
-    // Arrange — lastSuccessAt が消えると次回の窓が全期間に戻る/取りこぼす
-    state.storedStatus = JSON.stringify({ lastSuccessAt: '2026-08-14T12:00:00.000+09:00' });
-    const adapter: JukuDiagnosisAdapter = {
-      fetchByUserId: async () => null,
-      listByDateRange: async () => {
-        throw new Error('diagnosis API unreachable');
+  test('送信直前に本人が一致しなければ送らず整合記録に残す', async () => {
+    const outcome = await sendJukuDiagnosisResultUrl(
+      recordingDb,
+      // 紐づけ訂正後: 応募の現在アカウントが結果側と食い違う
+      target({ application_line_user_id: 'U-changed' }),
+      pushDeps,
+    );
+
+    expect(outcome).toBe('skipped');
+    expect(state.pushes).toHaveLength(0);
+    // 恒久条件なので claim せず attempts も消費しない
+    expect(state.claims).toHaveLength(0);
+    expect(state.integrityErrors[0]).toMatchObject({
+      error: 'result_url_send_line_user_id_mismatch',
+    });
+  });
+
+  test('応募が友だち未紐づけなら送らない', async () => {
+    const outcome = await sendJukuDiagnosisResultUrl(
+      recordingDb,
+      target({ application_line_user_id: null }),
+      pushDeps,
+    );
+
+    expect(outcome).toBe('skipped');
+    expect(state.pushes).toHaveLength(0);
+  });
+
+  test('claim に負けたら送らない (1 回性)', async () => {
+    state.claimResult = false;
+
+    const outcome = await sendJukuDiagnosisResultUrl(recordingDb, target(), pushDeps);
+
+    expect(outcome).toBe('skipped');
+    expect(state.pushes).toHaveLength(0);
+    expect(state.resolves).toHaveLength(0);
+  });
+
+  test('push 失敗は failed で確定して再試行に回す', async () => {
+    state.pushFails = true;
+
+    const outcome = await sendJukuDiagnosisResultUrl(recordingDb, target(), pushDeps);
+
+    expect(outcome).toBe('failed');
+    expect(state.resolves).toEqual([{ id: 'diag-1', result: 'failed' }]);
+  });
+});
+
+describe('runJukuDiagnosisResultUrlSend', () => {
+  const pushDeps = { accessTokenFor: async () => 'token' };
+
+  test('候補をまとめて送る', async () => {
+    state.urlTargets = [
+      {
+        id: 'diag-1',
+        application_id: 'app-1',
+        result_url: 'https://x.test/1',
+        line_user_id: 'U1',
+        line_account_id: 'acc-1',
+        application_line_user_id: 'U1',
+        friend_id: 'friend-1',
       },
-    };
+      {
+        id: 'diag-2',
+        application_id: 'app-2',
+        result_url: 'https://x.test/2',
+        line_user_id: 'U2',
+        line_account_id: 'acc-1',
+        application_line_user_id: 'U2',
+        friend_id: 'friend-2',
+      },
+    ];
 
-    // Act
-    await expect(syncJukuDiagnosis(recordingDb, {}, { adapter })).rejects.toThrow();
+    const result = await runJukuDiagnosisResultUrlSend(recordingDb, pushDeps, { limit: 5 });
 
-    // Assert
-    const saved = lastStatusWrite();
-    expect(saved?.lastSuccessAt).toBe('2026-08-14T12:00:00.000+09:00');
-    expect(saved?.lastError).toBe('diagnosis API unreachable');
+    expect(result).toMatchObject({ sent: 2, failed: 0, skipped: 0, budgetDeferred: 0 });
+    expect(state.pushes).toHaveLength(2);
+  });
+
+  test('予算が尽きたら次 tick へ持ち越す', async () => {
+    state.urlTargets = [
+      {
+        id: 'diag-1',
+        application_id: 'app-1',
+        result_url: 'https://x.test/1',
+        line_user_id: 'U1',
+        line_account_id: 'acc-1',
+        application_line_user_id: 'U1',
+        friend_id: 'friend-1',
+      },
+    ];
+    const budget = { remaining: 0, consume: () => {} };
+
+    const result = await runJukuDiagnosisResultUrlSend(recordingDb, pushDeps, { budget });
+
+    expect(result.budgetDeferred).toBe(1);
+    expect(state.pushes).toHaveLength(0);
   });
 });

@@ -37,6 +37,8 @@ const state = {
   /** application_id → activity_log(kind='status') の detail.to */
   history: new Map<string, string[]>(),
   diagnosisFriends: [] as Array<{ line_account_id: string; friend_id: string }>,
+  /** 入金済み導出 (決済 §8-3)。held は SQL 側で除外されるのでここには載せない */
+  paidFriends: [] as Array<{ line_account_id: string; friend_id: string; cohort: string }>,
   appliedMilestones: [] as MilestoneRow[],
   /** `${friendId} ${tagId}` */
   friendTags: new Set<string>(),
@@ -169,6 +171,9 @@ function makeDb(): D1Database {
             if (sql.includes('FROM juku_diagnosis_results')) {
               return { results: state.diagnosisFriends };
             }
+            if (sql.includes('FROM payments')) {
+              return { results: state.paidFriends };
+            }
             if (sql.includes('FROM friend_tags')) {
               const ids = new Set(values as string[]);
               const results: Array<{ friend_id: string; tag_id: string }> = [];
@@ -215,6 +220,8 @@ function makeApp(
     integrity_error: null,
     rev: 'rev-1',
     confirmation_status: 'pending',
+    entitlement_revoked_at: null,
+    entitlement_revoked_reason: null,
     created_at: '2026-08-01T00:00:00.000+09:00',
     updated_at: '2026-08-01T00:00:00.000+09:00',
     submission_created_at: '2026-08-01T09:00:00.000+09:00',
@@ -233,6 +240,7 @@ beforeEach(() => {
   state.applications = [];
   state.history = new Map();
   state.diagnosisFriends = [];
+  state.paidFriends = [];
   state.appliedMilestones = [];
   state.friendTags = new Set();
   state.scenarios = [];
@@ -466,6 +474,26 @@ describe('runJukuFunnelTagSelfHeal — タグの再導出', () => {
     expect(attachedTags().sort()).toEqual(
       ['tag:塾202610_応募', 'tag:塾202610_辞退'].sort(),
     );
+  });
+
+  test('入金済みの応募には 塾<期>_入金済み を付けるべき (決済 §8-3 手順 4.5)', async () => {
+    state.paidFriends = [{ line_account_id: 'acc-1', friend_id: 'friend-1', cohort: '202610' }];
+
+    await runJukuFunnelTagSelfHeal(makeDb());
+
+    expect(attachedTags()).toEqual(['tag:塾202610_入金済み']);
+  });
+
+  test('入金済み導出は共有予算を消費すべき', async () => {
+    state.paidFriends = [{ line_account_id: 'acc-1', friend_id: 'friend-1', cohort: '202610' }];
+
+    const withPaid = await runJukuFunnelTagSelfHeal(makeDb());
+    state.paidFriends = [];
+    state.friendTags = new Set();
+    const withoutPaid = await runJukuFunnelTagSelfHeal(makeDb());
+
+    expect(withPaid.attached).toBe(1);
+    expect(withoutPaid.attached).toBe(0);
   });
 
   test('紐づけ済み診断結果には 診断_受診済み を付けるべき', async () => {

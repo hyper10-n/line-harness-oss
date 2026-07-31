@@ -25,55 +25,526 @@ export interface JukuUnmatchedDiagnosisRow extends JukuDiagnosisRow {
   friend_display_name: string | null;
 }
 
-export interface JukuDiagnosisUpsertInput {
+/**
+ * 取り込む 1 スナップショット。封筒メタデータ 7 項目 (§11-6) を含む。
+ * 検証は呼び出し側 (sync) の責務 — この層は不備を弾かず、渡された値を保存する。
+ */
+export interface JukuDiagnosisSnapshotInput {
   /** 診断側の結果識別子。再取得・重複受信の同一判定の基準 (spec §7.3.2) */
   externalId: string;
   lineUserId: string | null;
   takenAt: string | null;
   /** 受領サマリー一式の JSON 文字列 */
   payload: string | null;
+  cohort: string | null;
+  schemaVersion: number | null;
+  engineVersion: string | null;
+  datasetVersion: string | null;
+  respondentDisplayName: string | null;
+  childGender: string | null;
+  resultUrl: string | null;
+  /** 封筒が主張する応募 ID。突合が成立しなくても原文を残す (§11-2) */
+  envelopeApplicationId: string | null;
 }
 
+/** 再受信で差分が出たときに integrity_error に刻む事由 */
+const CONTENT_DIFF_ERROR = 'diagnosis_snapshot_content_changed';
+
 /**
- * 診断結果の取り込み。同じ external_id の再受信は上書きする
- * (診断側が結果を更新した場合に最新のサマリーを保つ)。
+ * 診断結果の取り込み。**スナップショットは不変** (§11-4) — 同じ external_id の
+ * 再受信は保存内容を一切変えず、内容に差分があれば `integrity_error` に積んで
+ * 人が検出する。旧「原則更新・updatedAt 単調性・tombstone 自動処理」は失効。
+ *
  * 紐づけ状態 (application_id / link_kind / superseded / archived) は触らない。
  *
  * `created` は **INSERT が実際に行を作ったか**で判定する (事前 SELECT の有無では
  * 判定しない) — 重複起動が同じ結果を同時に取り込むと、どちらも「存在しない」を
  * 見て新規と数え、取り込み件数が二重に計上されるため。
  */
-export async function upsertJukuDiagnosisResult(
+export async function saveJukuDiagnosisSnapshot(
   db: D1Database,
-  input: JukuDiagnosisUpsertInput,
-): Promise<{ row: JukuDiagnosisRow; created: boolean }> {
+  input: JukuDiagnosisSnapshotInput,
+): Promise<{ row: JukuDiagnosisRow; created: boolean; contentChanged: boolean }> {
   const insert = await db
     .prepare(
-      `INSERT INTO juku_diagnosis_results (id, external_id, line_user_id, taken_at, payload)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO juku_diagnosis_results
+         (id, external_id, line_user_id, taken_at, payload, cohort, schema_version,
+          engine_version, dataset_version, respondent_display_name, child_gender,
+          result_url, envelope_application_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (external_id) DO NOTHING`,
     )
-    .bind(crypto.randomUUID(), input.externalId, input.lineUserId, input.takenAt, input.payload)
+    .bind(
+      crypto.randomUUID(),
+      input.externalId,
+      input.lineUserId,
+      input.takenAt,
+      input.payload,
+      input.cohort,
+      input.schemaVersion,
+      input.engineVersion,
+      input.datasetVersion,
+      input.respondentDisplayName,
+      input.childGender,
+      input.resultUrl,
+      input.envelopeApplicationId,
+    )
     .run();
 
   const created = (insert.meta?.changes ?? 0) > 0;
-  if (!created) {
-    await db
-      .prepare(
-        `UPDATE juku_diagnosis_results
-            SET line_user_id = ?, taken_at = ?, payload = ?
-          WHERE external_id = ?`,
-      )
-      .bind(input.lineUserId, input.takenAt, input.payload, input.externalId)
-      .run();
-  }
 
   const row = await db
     .prepare(`SELECT * FROM juku_diagnosis_results WHERE external_id = ?`)
     .bind(input.externalId)
     .first<JukuDiagnosisRow>();
-  if (!row) throw new Error(`diagnosis upsert failed for external_id=${input.externalId}`);
-  return { row, created };
+  if (!row) throw new Error(`diagnosis save failed for external_id=${input.externalId}`);
+  if (created) return { row, created, contentChanged: false };
+
+  // 同一 externalId の再受信。保存済みと中身が違えば「診断側が結果を作り直した」
+  // 異常の信号なので記録に残す (行は書き換えない)
+  const contentChanged = snapshotDiffers(row, input);
+  if (contentChanged && row.integrity_error === null) {
+    await db
+      .prepare(
+        `UPDATE juku_diagnosis_results SET integrity_error = ?
+          WHERE id = ? AND integrity_error IS NULL`,
+      )
+      .bind(CONTENT_DIFF_ERROR, row.id)
+      .run();
+    return { row: { ...row, integrity_error: CONTENT_DIFF_ERROR }, created, contentChanged };
+  }
+  return { row, created, contentChanged };
+}
+
+function snapshotDiffers(row: JukuDiagnosisRow, input: JukuDiagnosisSnapshotInput): boolean {
+  return (
+    row.line_user_id !== input.lineUserId ||
+    row.taken_at !== input.takenAt ||
+    row.payload !== input.payload ||
+    row.cohort !== input.cohort ||
+    row.schema_version !== input.schemaVersion ||
+    row.engine_version !== input.engineVersion ||
+    row.dataset_version !== input.datasetVersion ||
+    row.respondent_display_name !== input.respondentDisplayName ||
+    row.child_gender !== input.childGender ||
+    row.result_url !== input.resultUrl ||
+    row.envelope_application_id !== input.envelopeApplicationId
+  );
+}
+
+/**
+ * 診断結果の整合エラー (§11-2 の未突合事由・§11-4 の内容差分・§11-8 の
+ * lineUserId 不一致)。最後の事由で上書きする — 解消は生文字列を CAS 条件に
+ * 消す運用なので (§12-2)、値が変わっていれば運営の古い解消操作が 409 になる。
+ */
+export async function setJukuDiagnosisIntegrityError(
+  db: D1Database,
+  id: string,
+  integrityError: string | null,
+): Promise<void> {
+  await db
+    .prepare(`UPDATE juku_diagnosis_results SET integrity_error = ? WHERE id = ?`)
+    .bind(integrityError, id)
+    .run();
+}
+
+/**
+ * 封筒検証で弾いた受信の台帳 (§11-6)。**行を作れない異常でも消失させない**ため
+ * juku_diagnosis_results とは別テーブルに積む。
+ *
+ * `envelopeSummary` はマスク済み要約 — payload 本文や氏名は入れない (§2-3)。
+ */
+export async function recordJukuDiagnosisIntakeError(
+  db: D1Database,
+  input: { reason: string; envelopeSummary?: string | null },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO juku_diagnosis_intake_errors (id, reason, envelope_summary)
+       VALUES (?, ?, ?)`,
+    )
+    .bind(crypto.randomUUID(), input.reason, input.envelopeSummary ?? null)
+    .run();
+}
+
+// ─── C6a: 突合成立時の結果 URL 送信 (§11-6 / §2-3) ───────────────────────────
+
+/** C6a の送信上限。無限再送の安全弁 (判断 #12) */
+export const RESULT_URL_SEND_MAX_ATTEMPTS = 5;
+
+/**
+ * 送信候補の述語。**現在結果のみ** — §11-3 の「古い後着の superseded 直接紐づけ」行や
+ * 対象外処分済みの行に旧 URL を push しない。
+ *
+ * runner の対象は `state IS NULL`（claim 前停止の回収。突合成立時の inline push は
+ * 最適化で、欠けても runner が完遂を保証する）と `failed`（attempts 上限未満）の両方。
+ * `sending` 残留は自動 failed 化しない — push は取消不能なので人が確定する (§12-2)。
+ */
+const resultUrlSendable = (t = '') => `
+  ${t}application_id IS NOT NULL AND ${t}result_url IS NOT NULL
+  AND ${t}superseded = 0 AND ${t}archived = 0
+  -- 整合エラーのある行は候補から外す (P1-RT2)。本人不一致で送信を拒否された行は
+  -- claim も state 更新もされないまま received_at ASC LIMIT n の先頭に居座り続け、
+  -- 正当な入金者の結果 URL が永久に届かなくなる (窓の恒久占有)。しかも結果不明一覧
+  -- にも出ないので誰も気づけない。integrity_error を解消するまで対象外にし、
+  -- 人が §12-2 で解消したら自然に候補へ戻る
+  AND ${t}integrity_error IS NULL
+  AND (${t}result_url_send_state IS NULL
+       OR (${t}result_url_send_state = 'failed'
+           AND ${t}result_url_send_attempts < ${RESULT_URL_SEND_MAX_ATTEMPTS}))`;
+
+export interface JukuDiagnosisResultUrlTarget {
+  id: string;
+  application_id: string;
+  result_url: string;
+  /** 結果側の LINE userId (取り込み時の値) */
+  line_user_id: string | null;
+  line_account_id: string;
+  /** 応募の**現在**の LINE userId。送信直前の一致再確認に使う */
+  application_line_user_id: string | null;
+  friend_id: string | null;
+}
+
+/**
+ * 送信候補の一括取得。応募と友だちを JOIN で連れてくる — 1 件ずつ引くと
+ * サブリクエスト予算を食う (判断 #22 と同じ理由)。
+ */
+export async function listJukuDiagnosisResultUrlTargets(
+  db: D1Database,
+  limit: number,
+): Promise<JukuDiagnosisResultUrlTarget[]> {
+  const result = await db
+    .prepare(
+      `SELECT d.id, d.application_id, d.result_url, d.line_user_id,
+              a.line_account_id, a.friend_id,
+              f.line_user_id AS application_line_user_id
+         FROM juku_diagnosis_results d
+         JOIN juku_applications a ON a.id = d.application_id
+         LEFT JOIN friends f ON f.id = a.friend_id
+        WHERE ${resultUrlSendable('d.')}
+        ORDER BY d.received_at ASC
+        LIMIT ?`,
+    )
+    .bind(limit)
+    .all<JukuDiagnosisResultUrlTarget>();
+  return result.results ?? [];
+}
+
+/** 突合成立時の inline push 用に 1 件だけ引く (同じ述語・同じ射影) */
+export async function getJukuDiagnosisResultUrlTarget(
+  db: D1Database,
+  diagnosisId: string,
+): Promise<JukuDiagnosisResultUrlTarget | null> {
+  return db
+    .prepare(
+      `SELECT d.id, d.application_id, d.result_url, d.line_user_id,
+              a.line_account_id, a.friend_id,
+              f.line_user_id AS application_line_user_id
+         FROM juku_diagnosis_results d
+         JOIN juku_applications a ON a.id = d.application_id
+         LEFT JOIN friends f ON f.id = a.friend_id
+        WHERE d.id = ? AND ${resultUrlSendable('d.')}`,
+    )
+    .bind(diagnosisId)
+    .first<JukuDiagnosisResultUrlTarget>();
+}
+
+/**
+ * 送信の claim (1 回性)。`NULL` または `failed`(attempts 上限未満) からだけ
+ * `sending` へ進める。attempts はここで加算する — push 前に数えることで、
+ * 応答が返らないまま停止した試行も上限に算入される。
+ */
+export async function claimJukuDiagnosisResultUrlSend(
+  db: D1Database,
+  diagnosisId: string,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE juku_diagnosis_results
+          SET result_url_send_state = 'sending',
+              result_url_send_attempts = result_url_send_attempts + 1,
+              result_url_claimed_at = ?
+        WHERE id = ? AND ${resultUrlSendable()}`,
+    )
+    .bind(jstNow(), diagnosisId)
+    .run();
+  return (result.meta?.changes ?? 0) > 0;
+}
+
+/** claim した送信の確定。`sending` からのみ遷移する */
+export async function resolveJukuDiagnosisResultUrlSend(
+  db: D1Database,
+  diagnosisId: string,
+  result: 'sent' | 'failed',
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE juku_diagnosis_results
+          SET result_url_send_state = ?,
+              result_url_sent_at = CASE WHEN ? = 'sent' THEN ? ELSE result_url_sent_at END,
+              result_url_claimed_at = NULL
+        WHERE id = ? AND result_url_send_state = 'sending'`,
+    )
+    .bind(result, result, jstNow(), diagnosisId)
+    .run();
+}
+
+/**
+ * 応募の LINE 紐づけを訂正したときの不一致検査 (§11-8)。
+ *
+ * 紐づけ済み結果 (現在結果・過去受診の**両方**) の `line_user_id` が応募の新しい
+ * 現在値と食い違う行に整合記録を立てる。**後始末 (解除・差し替え) は運営判断**で、
+ * ここでは自動で紐づけを外さない — 誤操作の訂正なのか本人のアカウント変更なのかは
+ * 機械では決められないため。
+ *
+ * 既に別の事由が立っている行は上書きしない (先に立っている方が調査の起点として重い)。
+ */
+export async function flagJukuDiagnosisLineUserMismatch(
+  db: D1Database,
+  applicationId: string,
+  currentLineUserId: string,
+): Promise<{ flagged: number }> {
+  const result = await db
+    .prepare(
+      `UPDATE juku_diagnosis_results
+          SET integrity_error = 'application_line_user_id_corrected'
+        WHERE application_id = ?
+          AND (line_user_id IS NULL OR line_user_id <> ?)
+          AND integrity_error IS NULL`,
+    )
+    .bind(applicationId, currentLineUserId)
+    .run();
+  return { flagged: result.meta?.changes ?? 0 };
+}
+
+// ─── §12-2 整合エラー一覧 (diagnosis キー) ───────────────────────────────────
+
+export interface JukuDiagnosisIntegrityRow {
+  id: string;
+  external_id: string;
+  line_user_id: string | null;
+  application_id: string | null;
+  envelope_application_id: string | null;
+  taken_at: string | null;
+  received_at: string;
+  integrity_error: string;
+}
+
+/** 未突合・内容差分・lineUserId 不一致。生文字列を CAS に使うので原文のまま返す */
+export async function listJukuDiagnosisIntegrityErrors(
+  db: D1Database,
+  limit = 200,
+): Promise<JukuDiagnosisIntegrityRow[]> {
+  const result = await db
+    .prepare(
+      `SELECT id, external_id, line_user_id, application_id, envelope_application_id,
+              taken_at, received_at, integrity_error
+         FROM juku_diagnosis_results
+        WHERE integrity_error IS NOT NULL
+        ORDER BY received_at DESC
+        LIMIT ?`,
+    )
+    .bind(limit)
+    .all<JukuDiagnosisIntegrityRow>();
+  return result.results ?? [];
+}
+
+/** 解消は生文字列を CAS 条件に (seminar の rawError と同じ規則 — §12-2) */
+export async function clearJukuDiagnosisIntegrityError(
+  db: D1Database,
+  id: string,
+  expectedError: string,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE juku_diagnosis_results SET integrity_error = NULL
+        WHERE id = ? AND integrity_error = ?`,
+    )
+    .bind(id, expectedError)
+    .run();
+  return (result.meta?.changes ?? 0) === 1;
+}
+
+export interface JukuDiagnosisIntakeErrorRow {
+  id: string;
+  received_at: string;
+  reason: string;
+  envelope_summary: string | null;
+}
+
+/** 行を作れなかった封筒検証エラーの未解決分 (§11-6 の台帳) */
+export async function listJukuDiagnosisIntakeErrors(
+  db: D1Database,
+  limit = 200,
+): Promise<JukuDiagnosisIntakeErrorRow[]> {
+  const result = await db
+    .prepare(
+      `SELECT id, received_at, reason, envelope_summary
+         FROM juku_diagnosis_intake_errors
+        WHERE resolved = 0
+        ORDER BY received_at DESC
+        LIMIT ?`,
+    )
+    .bind(limit)
+    .all<JukuDiagnosisIntakeErrorRow>();
+  return result.results ?? [];
+}
+
+export async function resolveJukuDiagnosisIntakeError(
+  db: D1Database,
+  id: string,
+): Promise<boolean> {
+  const result = await db
+    .prepare(`UPDATE juku_diagnosis_intake_errors SET resolved = 1 WHERE id = ? AND resolved = 0`)
+    .bind(id)
+    .run();
+  return (result.meta?.changes ?? 0) === 1;
+}
+
+export interface JukuDiagnosisSendIssueRow {
+  id: string;
+  external_id: string;
+  application_id: string | null;
+  result_url: string | null;
+  result_url_send_state: string | null;
+  result_url_send_attempts: number;
+  result_url_claimed_at: string | null;
+  /** 'unknown' = sending のまま 10 分超 (結果不明) / 'exhausted' = attempts 上限到達 */
+  issue_kind: 'unknown' | 'exhausted';
+}
+
+/**
+ * C6a の要対応一覧 (§12-2)。
+ *   - `sending` かつ claimed_at 10 分超 = **結果不明**。push 成功後の停止があり得る
+ *     ので**自動 failed 化しない** — 人が sent / failed を確定する
+ *   - `failed` かつ attempts 上限到達 = 自動再試行が止まっている
+ */
+export async function listJukuDiagnosisSendIssues(
+  db: D1Database,
+  input: { staleBefore: string; limit?: number },
+): Promise<JukuDiagnosisSendIssueRow[]> {
+  const result = await db
+    .prepare(
+      `SELECT id, external_id, application_id, result_url, result_url_send_state,
+              result_url_send_attempts, result_url_claimed_at,
+              CASE WHEN result_url_send_state = 'sending' THEN 'unknown' ELSE 'exhausted' END
+                AS issue_kind
+         FROM juku_diagnosis_results
+        WHERE (result_url_send_state = 'sending'
+                 AND result_url_claimed_at IS NOT NULL
+                 AND result_url_claimed_at < ?1)
+           OR (result_url_send_state = 'failed'
+                 AND result_url_send_attempts >= ${RESULT_URL_SEND_MAX_ATTEMPTS})
+        ORDER BY result_url_claimed_at DESC
+        LIMIT ?2`,
+    )
+    .bind(input.staleBefore, input.limit ?? 200)
+    .all<JukuDiagnosisSendIssueRow>();
+  return result.results ?? [];
+}
+
+/** 結果不明の手動確定 (`sending` からのみ)。自動遷移は設けない */
+export async function confirmJukuDiagnosisResultUrlSend(
+  db: D1Database,
+  id: string,
+  result: 'sent' | 'failed',
+): Promise<boolean> {
+  const updated = await db
+    .prepare(
+      `UPDATE juku_diagnosis_results
+          SET result_url_send_state = ?,
+              result_url_sent_at = CASE WHEN ? = 'sent' THEN ? ELSE result_url_sent_at END,
+              result_url_claimed_at = NULL
+        WHERE id = ? AND result_url_send_state = 'sending'`,
+    )
+    .bind(result, result, jstNow(), id)
+    .run();
+  return (updated.meta?.changes ?? 0) === 1;
+}
+
+/** attempts 上限到達の再試行リセット (`failed` からのみ)。runner が再び拾う */
+export async function resetJukuDiagnosisResultUrlSend(
+  db: D1Database,
+  id: string,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE juku_diagnosis_results
+          SET result_url_send_attempts = 0, result_url_claimed_at = NULL
+        WHERE id = ? AND result_url_send_state = 'failed'`,
+    )
+    .bind(id)
+    .run();
+  return (result.meta?.changes ?? 0) === 1;
+}
+
+/** 応募の現在診断 (superseded=0)。最新選択の判定材料 (§11-3) */
+export async function getCurrentJukuDiagnosisForApplication(
+  db: D1Database,
+  applicationId: string,
+): Promise<JukuDiagnosisRow | null> {
+  return db
+    .prepare(
+      `SELECT * FROM juku_diagnosis_results
+        WHERE application_id = ? AND superseded = 0`,
+    )
+    .bind(applicationId)
+    .first<JukuDiagnosisRow>();
+}
+
+/**
+ * 現在診断より**古い**結果の後着を、過去受診として直接紐づける (§11-3)。
+ *
+ * 突合条件を満たす限り未突合には落とさない — 落とすと当該 externalId の
+ * `basis=result` が `none` になり docs/50 §5-3 の契約に反する (紐づいた全
+ * スナップショットが同じ entitlement に解決される必要がある)。
+ *
+ * `superseded = 1` で入れるので現在診断は動かず、部分 UNIQUE
+ * (`application_id IS NOT NULL AND superseded = 0`) とも衝突しない。
+ */
+export async function linkJukuDiagnosisAsPast(
+  db: D1Database,
+  input: {
+    diagnosisId: string;
+    applicationId: string;
+    actor: JukuActorInput;
+    snapshot?: { externalId: string; takenAt: string | null };
+  },
+): Promise<{ linked: boolean }> {
+  const now = jstNow();
+  const results = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO juku_activity_log
+           (id, application_id, kind, detail, actor_staff_id, actor_name, reason, created_at)
+         SELECT ?, ?, 'link', ?, ?, ?, NULL, ?
+          WHERE EXISTS (SELECT 1 FROM juku_diagnosis_results
+                         WHERE id = ? AND application_id IS NULL AND archived = 0)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        input.applicationId,
+        linkLogDetail({
+          action: 'link',
+          diagnosisId: input.diagnosisId,
+          linkKind: 'auto',
+          snapshot: input.snapshot,
+        }),
+        input.actor.actorStaffId,
+        input.actor.actorName,
+        now,
+        input.diagnosisId,
+      ),
+    db
+      .prepare(
+        `UPDATE juku_diagnosis_results
+            SET application_id = ?, link_kind = 'auto', superseded = 1
+          WHERE id = ? AND application_id IS NULL AND archived = 0`,
+      )
+      .bind(input.applicationId, input.diagnosisId),
+  ]);
+
+  return { linked: (results[1]?.meta?.changes ?? 0) > 0 };
 }
 
 export async function getJukuDiagnosisById(
@@ -83,6 +554,20 @@ export async function getJukuDiagnosisById(
   return db
     .prepare(`SELECT * FROM juku_diagnosis_results WHERE id = ?`)
     .bind(id)
+    .first<JukuDiagnosisRow>();
+}
+
+/**
+ * 診断側の結果識別子で引く。entitlement (§10-1) の主キー照会 —
+ * 取り込み済みなら basis=result で判定し、無ければ basis=application へ落ちる。
+ */
+export async function getJukuDiagnosisByExternalId(
+  db: D1Database,
+  externalId: string,
+): Promise<JukuDiagnosisRow | null> {
+  return db
+    .prepare(`SELECT * FROM juku_diagnosis_results WHERE external_id = ?`)
+    .bind(externalId)
     .first<JukuDiagnosisRow>();
 }
 
@@ -263,8 +748,15 @@ export async function linkJukuDiagnosis(
 }
 
 /**
- * 紐づけの解除 (未突合プールへ戻す)。過去受診 (superseded=1) は解除できない —
- * 差し替えで降格した旧結果は応募参照を維持したまま残す仕様 (spec §7.3.1)。
+ * 紐づけの解除 (未突合プールへ戻す)。**現在結果・過去受診の双方に適用できる**
+ * (docs/50 C4 の要件 — §11-9)。解除された結果は entitlement 判定から自動で
+ * 外れる (`application_id` NULL 化の帰結)。
+ *
+ * **解除時は `superseded = 0` に戻す**: `application_id` NULL のまま
+ * `superseded = 1` を残すと、応募別一覧 (application 起点) にも未突合プール
+ * (superseded=0 想定) にも現れず、「保存全量に管理画面から常に到達できる」契約
+ * (docs/50 §5-2) に違反する。部分 UNIQUE は `application_id IS NOT NULL` 条件
+ * なので NULL 行同士は衝突しない。
  *
  * 履歴を先に、解除を後に置く: どちらも「解除前の状態」を同じ述語で見るので、
  * 読み取りから実行までに別の解除が割り込んでも両方 0 行になり、履歴だけが
@@ -288,7 +780,7 @@ export async function unlinkJukuDiagnosis(
            (id, application_id, kind, detail, actor_staff_id, actor_name, reason, created_at)
          SELECT ?, ?, 'link', ?, ?, ?, NULL, ?
           WHERE EXISTS (SELECT 1 FROM juku_diagnosis_results
-                         WHERE id = ? AND application_id = ? AND superseded = 0)`,
+                         WHERE id = ? AND application_id = ?)`,
       )
       .bind(
         crypto.randomUUID(),
@@ -307,8 +799,8 @@ export async function unlinkJukuDiagnosis(
     db
       .prepare(
         `UPDATE juku_diagnosis_results
-            SET application_id = NULL, link_kind = NULL
-          WHERE id = ? AND application_id = ? AND superseded = 0`,
+            SET application_id = NULL, link_kind = NULL, superseded = 0
+          WHERE id = ? AND application_id = ?`,
       )
       .bind(input.diagnosisId, input.expectedApplicationId),
   ]);

@@ -7,14 +7,24 @@ import { fileURLToPath } from 'node:url';
 import {
   archiveJukuDiagnosis,
   findJukuAutoLinkTarget,
+  flagJukuDiagnosisLineUserMismatch,
+  getCurrentJukuDiagnosisForApplication,
+  claimJukuDiagnosisResultUrlSend,
   getJukuDiagnosisById,
+  getJukuDiagnosisResultUrlTarget,
+  listJukuDiagnosisResultUrlTargets,
+  resolveJukuDiagnosisResultUrlSend,
   linkJukuDiagnosis,
+  linkJukuDiagnosisAsPast,
   listJukuDiagnosisCandidatesForLineUser,
   listUnmatchedJukuDiagnosis,
+  recordJukuDiagnosisIntakeError,
+  saveJukuDiagnosisSnapshot,
+  setJukuDiagnosisIntegrityError,
   unarchiveJukuDiagnosis,
   unlinkJukuDiagnosis,
-  upsertJukuDiagnosisResult,
   wasJukuDiagnosisManuallyUnlinked,
+  type JukuDiagnosisSnapshotInput,
 } from '../src/juku-diagnosis.js';
 import { listJukuDiagnosisForApplication } from '../src/juku-applications.js';
 import { deleteJukuDraftsForClosedForms, upsertJukuFormDraft } from '../src/juku-drafts.js';
@@ -108,18 +118,41 @@ function seedApplication(input: {
     );
 }
 
+/** 封筒 7 項目は既定で埋める (検証は sync 層の責務なので db テストでは固定値) */
+function snapshot(overrides: Partial<JukuDiagnosisSnapshotInput> = {}): JukuDiagnosisSnapshotInput {
+  return {
+    externalId: 'ext-1',
+    lineUserId: 'U1',
+    takenAt: '2026-08-14T21:03:00.000+09:00',
+    payload: JSON.stringify({ typeName: '【きつね一家】' }),
+    cohort: '202610',
+    schemaVersion: 2,
+    engineVersion: 'engine-1',
+    datasetVersion: 'dataset-1',
+    respondentDisplayName: '山田 花子',
+    childGender: 'female',
+    resultUrl: 'https://diagnosis.example.test/r/ext-1',
+    envelopeApplicationId: 'app-1',
+    ...overrides,
+  };
+}
+
 async function seedDiagnosis(input: {
   externalId: string;
   lineUserId?: string | null;
   takenAt?: string;
   payload?: unknown;
 }): Promise<string> {
-  const { row } = await upsertJukuDiagnosisResult(db, {
-    externalId: input.externalId,
-    lineUserId: input.lineUserId ?? 'U1',
-    takenAt: input.takenAt ?? '2026-08-14T21:03:00.000+09:00',
-    payload: JSON.stringify(input.payload ?? { typeName: '【きつね一家】' }),
-  });
+  const { row } = await saveJukuDiagnosisSnapshot(
+    db,
+    snapshot({
+      externalId: input.externalId,
+      lineUserId: input.lineUserId ?? 'U1',
+      takenAt: input.takenAt ?? '2026-08-14T21:03:00.000+09:00',
+      payload: JSON.stringify(input.payload ?? { typeName: '【きつね一家】' }),
+      resultUrl: `https://diagnosis.example.test/r/${input.externalId}`,
+    }),
+  );
   return row.id;
 }
 
@@ -182,29 +215,79 @@ beforeEach(() => {
   db = asD1(sqlite);
 });
 
-describe('upsertJukuDiagnosisResult', () => {
-  test('同じ external_id の再受信はサマリーを上書きし行を増やさないべき', async () => {
+describe('saveJukuDiagnosisSnapshot', () => {
+  test('封筒メタデータ 7 項目を保存すべき', async () => {
+    const { row, created } = await saveJukuDiagnosisSnapshot(db, snapshot());
+
+    expect(created).toBe(true);
+    expect(row).toMatchObject({
+      external_id: 'ext-1',
+      cohort: '202610',
+      schema_version: 2,
+      engine_version: 'engine-1',
+      dataset_version: 'dataset-1',
+      respondent_display_name: '山田 花子',
+      child_gender: 'female',
+      result_url: 'https://diagnosis.example.test/r/ext-1',
+      envelope_application_id: 'app-1',
+    });
+  });
+
+  test('同じ external_id の再受信は保存内容を書き換えないべき (不変スナップショット)', async () => {
     // Arrange
-    const first = await upsertJukuDiagnosisResult(db, {
-      externalId: 'ext-1',
-      lineUserId: 'U1',
-      takenAt: '2026-08-14T21:03:00.000+09:00',
-      payload: '{"typeName":"【きつね一家】"}',
-    });
+    const first = await saveJukuDiagnosisSnapshot(db, snapshot());
 
-    // Act
-    const second = await upsertJukuDiagnosisResult(db, {
-      externalId: 'ext-1',
-      lineUserId: 'U1',
-      takenAt: '2026-08-14T21:03:00.000+09:00',
-      payload: '{"typeName":"【かめ一家】"}',
-    });
+    // Act — 診断側が結果を作り直して送ってきた場合
+    const second = await saveJukuDiagnosisSnapshot(
+      db,
+      snapshot({ payload: '{"typeName":"【かめ一家】"}' }),
+    );
 
-    // Assert
+    // Assert — 旧実装は上書きしていた。今は初回の内容が正
     expect(first.created).toBe(true);
     expect(second.created).toBe(false);
     expect(second.row.id).toBe(first.row.id);
-    expect(second.row.payload).toBe('{"typeName":"【かめ一家】"}');
+    expect(second.row.payload).toBe(JSON.stringify({ typeName: '【きつね一家】' }));
+  });
+
+  test('内容差分は integrity_error に積んで人が検出できるようにすべき', async () => {
+    await saveJukuDiagnosisSnapshot(db, snapshot());
+
+    const second = await saveJukuDiagnosisSnapshot(
+      db,
+      snapshot({ payload: '{"typeName":"【かめ一家】"}' }),
+    );
+
+    expect(second.contentChanged).toBe(true);
+    expect(second.row.integrity_error).toBe('diagnosis_snapshot_content_changed');
+    expect((await getJukuDiagnosisById(db, second.row.id))?.integrity_error).toBe(
+      'diagnosis_snapshot_content_changed',
+    );
+  });
+
+  test('同一内容の再受信は integrity_error を立てないべき (再取得は無害)', async () => {
+    await saveJukuDiagnosisSnapshot(db, snapshot());
+
+    const second = await saveJukuDiagnosisSnapshot(db, snapshot());
+
+    expect(second.contentChanged).toBe(false);
+    expect(second.row.integrity_error).toBeNull();
+  });
+
+  test('既にある整合エラーを内容差分で上書きしないべき', async () => {
+    const { row } = await saveJukuDiagnosisSnapshot(db, snapshot());
+    sqlite
+      .prepare(`UPDATE juku_diagnosis_results SET integrity_error = 'lineuser_mismatch' WHERE id = ?`)
+      .run(row.id);
+
+    const second = await saveJukuDiagnosisSnapshot(
+      db,
+      snapshot({ payload: '{"typeName":"【かめ一家】"}' }),
+    );
+
+    // 先に立っている事由の方が調査の起点として重い
+    expect(second.contentChanged).toBe(true);
+    expect(second.row.integrity_error).toBe('lineuser_mismatch');
   });
 
   test('既にある行に対する取り込みは INSERT が走らないので created=false にすべき', async () => {
@@ -218,17 +301,12 @@ describe('upsertJukuDiagnosisResult', () => {
       .run();
 
     // Act
-    const result = await upsertJukuDiagnosisResult(db, {
-      externalId: 'ext-1',
-      lineUserId: 'U1',
-      takenAt: '2026-08-14T21:03:00.000+09:00',
-      payload: '{"typeName":"【きつね一家】"}',
-    });
+    const result = await saveJukuDiagnosisSnapshot(db, snapshot());
 
     // Assert
     expect(result.created).toBe(false);
     expect(result.row.id).toBe('diag-pre');
-    expect(result.row.payload).toBe('{"typeName":"【きつね一家】"}');
+    expect(result.row.payload).toBe('{}');
   });
 
   test('紐づけ済みの結果を再受信しても紐づけ状態を落とさないべき', async () => {
@@ -238,12 +316,10 @@ describe('upsertJukuDiagnosisResult', () => {
     await link({ diagnosisId: id, applicationId: 'app-1' });
 
     // Act
-    const { row } = await upsertJukuDiagnosisResult(db, {
-      externalId: 'ext-1',
-      lineUserId: 'U1',
-      takenAt: '2026-08-14T21:03:00.000+09:00',
-      payload: '{"typeName":"【きつね一家】"}',
-    });
+    const { row } = await saveJukuDiagnosisSnapshot(
+      db,
+      snapshot({ resultUrl: 'https://diagnosis.example.test/r/ext-1' }),
+    );
 
     // Assert
     expect(row.application_id).toBe('app-1');
@@ -488,7 +564,7 @@ describe('unlinkJukuDiagnosis', () => {
     expect(pool[0].link_kind).toBeNull();
   });
 
-  test('過去受診 (差し替えで降格した旧結果) は解除できないべき', async () => {
+  test('過去受診 (差し替えで降格した旧結果) も解除できるべき (docs/50 C4)', async () => {
     // Arrange
     seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
     const oldId = await seedDiagnosis({ externalId: 'ext-old' });
@@ -503,9 +579,16 @@ describe('unlinkJukuDiagnosis', () => {
     // Act
     const result = await unlink({ diagnosisId: oldId, expectedApplicationId: 'app-1' });
 
-    // Assert
-    expect(result.unlinked).toBe(false);
-    expect((await getJukuDiagnosisById(db, oldId))?.application_id).toBe('app-1');
+    // Assert — 解除された過去受診は entitlement 判定から自動で外れる
+    expect(result.unlinked).toBe(true);
+    const old = await getJukuDiagnosisById(db, oldId);
+    expect(old?.application_id).toBeNull();
+    // superseded を 1 のまま残すと応募別一覧にも未突合プールにも現れず、
+    // 「保存全量に管理画面から到達できる」契約 (docs/50 §5-2) を破る
+    expect(old?.superseded).toBe(0);
+    expect((await listUnmatchedJukuDiagnosis(db)).map((r) => r.id)).toContain(oldId);
+    // 現在診断は動かない
+    expect((await getCurrentJukuDiagnosisForApplication(db, 'app-1'))?.id).toBe(newId);
   });
 
   test('未突合の結果の解除は 0 行を返すべき', async () => {
@@ -765,5 +848,297 @@ describe('deleteJukuDraftsForClosedForms', () => {
       .prepare(`SELECT form_id FROM juku_form_drafts`)
       .all() as Array<{ form_id: string }>;
     expect(remaining.map((r) => r.form_id)).toEqual(['form-1']);
+  });
+});
+
+describe('linkJukuDiagnosisAsPast', () => {
+  test('現在診断を動かさず過去受診として紐づけるべき', async () => {
+    // Arrange — current より古い結果が後から届いたケース (§11-3)
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const currentId = await seedDiagnosis({
+      externalId: 'ext-new',
+      takenAt: '2026-08-14T21:03:00.000+09:00',
+    });
+    await link({ diagnosisId: currentId, applicationId: 'app-1', linkKind: 'auto' });
+    const lateId = await seedDiagnosis({
+      externalId: 'ext-old',
+      takenAt: '2026-08-01T10:00:00.000+09:00',
+    });
+
+    // Act
+    const result = await linkJukuDiagnosisAsPast(db, {
+      diagnosisId: lateId,
+      applicationId: 'app-1',
+      actor: ACTOR,
+      snapshot: { externalId: 'ext-old', takenAt: '2026-08-01T10:00:00.000+09:00' },
+    });
+
+    // Assert — 未突合に落とさない (落とすと basis=result が none になり契約違反)
+    expect(result.linked).toBe(true);
+    const late = await getJukuDiagnosisById(db, lateId);
+    expect(late?.application_id).toBe('app-1');
+    expect(late?.superseded).toBe(1);
+    expect((await getCurrentJukuDiagnosisForApplication(db, 'app-1'))?.id).toBe(currentId);
+    expect(await listUnmatchedJukuDiagnosis(db)).toHaveLength(0);
+  });
+
+  test('紐づけと履歴が同時に成立すべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const id = await seedDiagnosis({ externalId: 'ext-old' });
+
+    await linkJukuDiagnosisAsPast(db, {
+      diagnosisId: id,
+      applicationId: 'app-1',
+      actor: ACTOR,
+    });
+
+    const logs = linkLogs('app-1');
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0].detail)).toMatchObject({
+      action: 'link',
+      diagnosisId: id,
+      linkKind: 'auto',
+    });
+  });
+
+  test('既に紐づいている結果には二重に付けないべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    seedApplication({ id: 'app-2', submissionId: 'sub-2', friendId: 'friend-2' });
+    const id = await seedDiagnosis({ externalId: 'ext-1' });
+    await link({ diagnosisId: id, applicationId: 'app-1' });
+
+    const result = await linkJukuDiagnosisAsPast(db, {
+      diagnosisId: id,
+      applicationId: 'app-2',
+      actor: ACTOR,
+    });
+
+    expect(result.linked).toBe(false);
+    expect((await getJukuDiagnosisById(db, id))?.application_id).toBe('app-1');
+    expect(linkLogs('app-2')).toHaveLength(0);
+  });
+
+  test('対象外処分済みの結果には付けないべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const id = await seedDiagnosis({ externalId: 'ext-1' });
+    await archiveJukuDiagnosis(db, id);
+
+    const result = await linkJukuDiagnosisAsPast(db, {
+      diagnosisId: id,
+      applicationId: 'app-1',
+      actor: ACTOR,
+    });
+
+    expect(result.linked).toBe(false);
+  });
+});
+
+describe('recordJukuDiagnosisIntakeError', () => {
+  test('行を作れない封筒の異常を台帳に残すべき', async () => {
+    await recordJukuDiagnosisIntakeError(db, {
+      reason: 'schema_version_mismatch',
+      envelopeSummary: '{"hasExternalId":true,"jukuApplicationId":"app-1"}',
+    });
+
+    const rows = sqlite
+      .prepare(`SELECT reason, envelope_summary, resolved FROM juku_diagnosis_intake_errors`)
+      .all() as Array<{ reason: string; envelope_summary: string | null; resolved: number }>;
+    expect(rows).toEqual([
+      {
+        reason: 'schema_version_mismatch',
+        envelope_summary: '{"hasExternalId":true,"jukuApplicationId":"app-1"}',
+        resolved: 0,
+      },
+    ]);
+  });
+});
+
+describe('setJukuDiagnosisIntegrityError', () => {
+  test('事由を書き、null で消せるべき', async () => {
+    const id = await seedDiagnosis({ externalId: 'ext-1' });
+
+    await setJukuDiagnosisIntegrityError(db, id, 'lineuser_mismatch');
+    expect((await getJukuDiagnosisById(db, id))?.integrity_error).toBe('lineuser_mismatch');
+
+    await setJukuDiagnosisIntegrityError(db, id, null);
+    expect((await getJukuDiagnosisById(db, id))?.integrity_error).toBeNull();
+  });
+});
+
+describe('C6a — 結果 URL 送信の claim (§11-6)', () => {
+  async function seedLinked(overrides: { superseded?: number; archived?: number } = {}) {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const id = await seedDiagnosis({ externalId: 'ext-1' });
+    await link({ diagnosisId: id, applicationId: 'app-1' });
+    if (overrides.superseded !== undefined || overrides.archived !== undefined) {
+      sqlite
+        .prepare(`UPDATE juku_diagnosis_results SET superseded = ?, archived = ? WHERE id = ?`)
+        .run(overrides.superseded ?? 0, overrides.archived ?? 0, id);
+    }
+    return id;
+  }
+
+  test('現在結果を候補に出し、応募と友だちを一緒に返すべき', async () => {
+    const id = await seedLinked();
+
+    const targets = await listJukuDiagnosisResultUrlTargets(db, 10);
+
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toMatchObject({
+      id,
+      application_id: 'app-1',
+      line_user_id: 'U1',
+      application_line_user_id: 'U1',
+      line_account_id: 'acc-1',
+    });
+    expect(targets[0].result_url).toContain('https://');
+  });
+
+  test('過去受診と対象外処分済みは候補に出さないべき', async () => {
+    await seedLinked({ superseded: 1 });
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+
+    sqlite.prepare(`UPDATE juku_diagnosis_results SET superseded = 0, archived = 1`).run();
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+  });
+
+  test('整合エラーのある行は候補から外し、窓を占有させないべき (P1-RT2)', async () => {
+    // 本人不一致で送信を拒否された行は claim も state 更新もされないので、
+    // 除外しないと received_at ASC LIMIT n の先頭に居座り、正当な入金者の
+    // 結果 URL が永久に届かなくなる
+    const id = await seedLinked();
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(1);
+
+    await setJukuDiagnosisIntegrityError(db, id, 'result_url_send_line_user_id_mismatch');
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+    // claim も通らない (inline push 経路からも外れる)
+    expect(await claimJukuDiagnosisResultUrlSend(db, id)).toBe(false);
+
+    // §12-2 で人が解消したら自然に候補へ戻る
+    await setJukuDiagnosisIntegrityError(db, id, null);
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(1);
+  });
+
+  test('未突合の結果は候補に出さないべき', async () => {
+    await seedDiagnosis({ externalId: 'ext-1' });
+
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+  });
+
+  test('claim は 1 回だけ成功すべき (二重送信の防止)', async () => {
+    const id = await seedLinked();
+
+    expect(await claimJukuDiagnosisResultUrlSend(db, id)).toBe(true);
+    expect(await claimJukuDiagnosisResultUrlSend(db, id)).toBe(false);
+
+    const row = await getJukuDiagnosisById(db, id);
+    expect(row?.result_url_send_state).toBe('sending');
+    expect(row?.result_url_send_attempts).toBe(1);
+    expect(row?.result_url_claimed_at).toBeTruthy();
+  });
+
+  test('sending 中は候補から外れるべき', async () => {
+    const id = await seedLinked();
+    await claimJukuDiagnosisResultUrlSend(db, id);
+
+    // push は取消不能なので sending 残留は自動再送しない (人が確定する)
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+  });
+
+  test('failed は上限まで再 claim でき、上限到達で止まるべき', async () => {
+    const id = await seedLinked();
+
+    for (let i = 1; i <= 5; i++) {
+      expect(await claimJukuDiagnosisResultUrlSend(db, id)).toBe(true);
+      await resolveJukuDiagnosisResultUrlSend(db, id, 'failed');
+    }
+
+    expect((await getJukuDiagnosisById(db, id))?.result_url_send_attempts).toBe(5);
+    expect(await claimJukuDiagnosisResultUrlSend(db, id)).toBe(false);
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+  });
+
+  test('sent は再送も再 claim もされないべき', async () => {
+    const id = await seedLinked();
+    await claimJukuDiagnosisResultUrlSend(db, id);
+    await resolveJukuDiagnosisResultUrlSend(db, id, 'sent');
+
+    const row = await getJukuDiagnosisById(db, id);
+    expect(row?.result_url_send_state).toBe('sent');
+    expect(row?.result_url_sent_at).toBeTruthy();
+    expect(row?.result_url_claimed_at).toBeNull();
+    expect(await claimJukuDiagnosisResultUrlSend(db, id)).toBe(false);
+    expect(await listJukuDiagnosisResultUrlTargets(db, 10)).toHaveLength(0);
+  });
+
+  test('resolve は sending からのみ効くべき', async () => {
+    const id = await seedLinked();
+
+    await resolveJukuDiagnosisResultUrlSend(db, id, 'sent');
+
+    expect((await getJukuDiagnosisById(db, id))?.result_url_send_state).toBeNull();
+  });
+
+  test('inline push 用の単件取得も同じ述語で絞るべき', async () => {
+    const id = await seedLinked();
+    expect((await getJukuDiagnosisResultUrlTarget(db, id))?.id).toBe(id);
+
+    await claimJukuDiagnosisResultUrlSend(db, id);
+    expect(await getJukuDiagnosisResultUrlTarget(db, id)).toBeNull();
+  });
+});
+
+describe('flagJukuDiagnosisLineUserMismatch (§11-8)', () => {
+  test('紐づけ済み結果の lineUserId が訂正後の現在値と違えば整合記録を立てるべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const id = await seedDiagnosis({ externalId: 'ext-1', lineUserId: 'U1' });
+    await link({ diagnosisId: id, applicationId: 'app-1' });
+
+    // 応募の LINE 紐づけが別アカウントへ訂正された
+    const { flagged } = await flagJukuDiagnosisLineUserMismatch(db, 'app-1', 'U2');
+
+    expect(flagged).toBe(1);
+    const row = await getJukuDiagnosisById(db, id);
+    expect(row?.integrity_error).toBe('application_line_user_id_corrected');
+    // 自動では解除しない (後始末は運営判断)
+    expect(row?.application_id).toBe('app-1');
+  });
+
+  test('一致していれば何もしないべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const id = await seedDiagnosis({ externalId: 'ext-1', lineUserId: 'U1' });
+    await link({ diagnosisId: id, applicationId: 'app-1' });
+
+    const { flagged } = await flagJukuDiagnosisLineUserMismatch(db, 'app-1', 'U1');
+
+    expect(flagged).toBe(0);
+    expect((await getJukuDiagnosisById(db, id))?.integrity_error).toBeNull();
+  });
+
+  test('過去受診も検査対象にすべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const oldId = await seedDiagnosis({ externalId: 'ext-old', lineUserId: 'U1' });
+    await link({ diagnosisId: oldId, applicationId: 'app-1' });
+    const newId = await seedDiagnosis({ externalId: 'ext-new', lineUserId: 'U1' });
+    await link({ diagnosisId: newId, applicationId: 'app-1', expectedCurrentDiagnosisId: oldId });
+
+    const { flagged } = await flagJukuDiagnosisLineUserMismatch(db, 'app-1', 'U2');
+
+    expect(flagged).toBe(2);
+    expect((await getJukuDiagnosisById(db, oldId))?.integrity_error).toBe(
+      'application_line_user_id_corrected',
+    );
+  });
+
+  test('既にある事由は上書きしないべき', async () => {
+    seedApplication({ id: 'app-1', submissionId: 'sub-1', friendId: 'friend-1' });
+    const id = await seedDiagnosis({ externalId: 'ext-1', lineUserId: 'U1' });
+    await link({ diagnosisId: id, applicationId: 'app-1' });
+    await setJukuDiagnosisIntegrityError(db, id, 'lineuser_mismatch');
+
+    const { flagged } = await flagJukuDiagnosisLineUserMismatch(db, 'app-1', 'U2');
+
+    expect(flagged).toBe(0);
+    expect((await getJukuDiagnosisById(db, id))?.integrity_error).toBe('lineuser_mismatch');
   });
 });
