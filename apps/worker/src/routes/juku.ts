@@ -1,11 +1,13 @@
 import { Hono, type Context } from 'hono';
 import {
   addFriendSelectionFlag,
+  adjudicateJukuEntitlement,
   aggregateJukuDailySeries,
   aggregateJukuFriendAddDaily,
   aggregateJukuSeminarKpi,
   applyJukuTransition,
   archiveJukuDiagnosis,
+  cancelPaymentIfUndelivered,
   claimJukuNotificationRun,
   clearJukuDuplicate,
   clearJukuSeminarIntegrityError,
@@ -21,8 +23,11 @@ import {
   finalizeJukuNotificationRun,
   getAccountSetting,
   findJukuAutoLinkTarget,
+  flagJukuDiagnosisLineUserMismatch,
   getFormById,
   getFormSubmissionById,
+  getFriendById,
+  getJukuDiagnosisByExternalId,
   getJukuDiagnosisById,
   getJukuApplicationById,
   getJukuApplicationByFormSubmissionId,
@@ -35,8 +40,11 @@ import {
   getJukuSeminarRegistrationById,
   getLatestJukuNotificationTest,
   getLineAccountById,
+  getPaymentById,
+  getPaymentLinkByTarget,
   getTagIdsByNames,
   getTemplateById,
+  jstNow,
   linkJukuDiagnosis,
   listActiveJukuNotificationRuns,
   listFriendSelectionFlags,
@@ -69,10 +77,34 @@ import {
   toJstString,
   unarchiveJukuDiagnosis,
   unlinkJukuDiagnosis,
+  updatePaymentDueAt,
+  listPaymentBoardSummaries,
+  listPaymentExperiencedTargetIds,
+  listPaymentIntegrityErrors,
+  listUnprocessedStripeEvents,
+  resetStripeEventForReprocess,
+  clearPaymentIntegrityError,
+  resetPaymentEffects,
+  listStalledPayments,
+  listUnresolvedPaymentNotifications,
+  confirmPaymentNotificationResult,
+  listJukuDiagnosisIntegrityErrors,
+  clearJukuDiagnosisIntegrityError,
+  listJukuDiagnosisIntakeErrors,
+  resolveJukuDiagnosisIntakeError,
+  listJukuDiagnosisSendIssues,
+  confirmJukuDiagnosisResultUrlSend,
+  resetJukuDiagnosisResultUrlSend,
+  jstOffsetFrom,
+  listConfirmedExperiencedApplicationIds,
+  listJukuEntitlementAdjudications,
+  countPaidPaymentsForCohort,
+  type PaymentBoardSummary,
   upsertJukuFormSettings,
   type JukuActivityLogInput,
   type JukuActorInput,
   type JukuApplicationListRow,
+  type JukuApplicationRow,
   type JukuApplicationWithAnswers,
   type JukuClassRow,
   type JukuDiagnosisRow,
@@ -108,8 +140,18 @@ import {
   attachFunnelTag,
   attachJukuApplicationStageTags,
   jukuStatusTagName,
+  jukuTagName,
+  reachedStatusesOf,
   seminarTagNames,
 } from '../services/juku-funnel-tags.js';
+import {
+  issueJukuHandoffToken,
+  type HandoffTokenFailureCode,
+} from '../services/juku-handoff-token.js';
+import {
+  sendJukuDiagnosisResultUrlFor,
+  syncJukuDiagnosisForLineUser,
+} from '../services/juku-diagnosis-sync.js';
 import {
   JUKU_SEMINAR_SYNC_STATUS_KEY,
   normalizeJstTimestamp,
@@ -118,10 +160,17 @@ import {
   parseSeminarIntegrityEvents,
   seminarRederiveTargets,
 } from '../services/juku-seminar-sync.js';
+import {
+  FUNNEL_TAG_WARNING,
+  completeTransitionTag,
+  resolveTransitionTagEffect,
+} from '../services/juku-transition-tags.js';
 import type { ImmediatePushContext } from '../services/immediate-first-step.js';
 import {
+  AUTO_VARIABLE_KEYS,
   NOTIFICATION_TARGET_STATUS,
   NOTIFICATION_TYPES,
+  PAYMENT_URL_PLACEHOLDER,
   breakdownCounts,
   buildAutoVariables,
   classifyNotificationTargets,
@@ -135,11 +184,22 @@ import {
   missingVariableValues,
   promotionDeadlineFrom,
   renderTemplate,
+  restrictedVariablesIn,
   targetSnapshotOf,
+  usesPaymentUrl,
   type JukuExcludedTarget,
   type JukuNotifierApplication,
+  type PaymentLinkHooks,
   type RenderedMessage,
 } from '../services/juku-notifier.js';
+import { resolveStripeClient } from '../services/stripe-client.js';
+import {
+  JUKU_TUITION_PURPOSE,
+  issueJukuTuitionPaymentForApplication,
+  normalizeDueAt,
+  paymentLinkUrl,
+  type PaymentIssueRejection,
+} from '../services/payment-issue.js';
 import type { Env } from '../index.js';
 
 // 志望校選び塾 CRM の API。M1 は募集ラウンド設定、M2 で選考ボード・配席・
@@ -307,66 +367,11 @@ function serializeApplicationState(application: JukuApplicationWithAnswers) {
 
 // ─── 集客ファネルのタグ付与フック (ファネル実装要件定義書 §5.3) ───────────────
 
-const FUNNEL_TAG_WARNING =
-  'タグの付与が完了していません。次回の自動修復で補われます';
-
 function pushContextOf(c: Context<Env>): ImmediatePushContext {
   return {
     defaultAccessToken: c.env.LINE_CHANNEL_ACCESS_TOKEN,
     workerUrl: c.env.WORKER_URL,
   };
-}
-
-/**
- * 遷移先の段タグを事前解決する。**friend 未紐づけの応募では null** —
- * 経験の記録は同バッチの activity_log が担い、後日の紐づけ時に遡及付与される。
- *
- * tags テーブルへの書き込みが失敗しても遷移自体は通す (タグは自己修復が
- * activity_log の履歴から復元できる)。
- */
-async function resolveTransitionTagEffect(
-  db: D1Database,
-  application: { cohort: string; friend_id: string | null },
-  toStatus: JukuApplicationStatus,
-): Promise<{ effect: { friendId: string; tagId: string } | null; warnings: string[] }> {
-  const friendId = application.friend_id;
-  if (!friendId) return { effect: null, warnings: [] };
-
-  const name = jukuStatusTagName(application.cohort, toStatus);
-  if (!name) return { effect: null, warnings: [] };
-
-  try {
-    return { effect: { friendId, tagId: await ensureTagByName(db, name) }, warnings: [] };
-  } catch (err) {
-    console.error('juku transition tag resolve error:', err);
-    return { effect: null, warnings: [FUNNEL_TAG_WARNING] };
-  }
-}
-
-/**
- * 遷移バッチのコミット後にタグを完遂する。失敗しても 500 にしない — 遷移本体は
- * コミット済みで、再試行は競合を招くだけ (完遂は pending + 自己修復が保証する)。
- */
-async function completeTransitionTag(
-  db: D1Database,
-  effect: { friendId: string; tagId: string } | null,
-  tagPendingClaimed: boolean,
-  push: ImmediatePushContext,
-): Promise<string[]> {
-  if (!effect) return [];
-
-  try {
-    await attachFunnelTag(db, effect.friendId, effect.tagId, {
-      // バッチが先に pending を作るので、この区別をしないと常に
-      // existedBefore=true 判定になり、既存タグへの再遷移が pending を残す
-      claimed: { existedBefore: !tagPendingClaimed },
-      push,
-    });
-    return [];
-  } catch (err) {
-    console.error('juku transition tag attach error:', err);
-    return [FUNNEL_TAG_WARNING];
-  }
 }
 
 const FUNNEL_MILESTONE_WARNING =
@@ -837,6 +842,26 @@ interface BoardApplication {
   /** この応募の友だちの結果が未突合プールにいる件数 (screens §1-5 の `未突合` バッジ) */
   unmatchedCandidateCount: number;
   notifications: Array<{ type: string; result: string; createdAt: string }>;
+  /** live 行の決済サマリ (§12-1)。live 行が無ければ null = 未発行 */
+  payment: {
+    id: string;
+    status: string;
+    dueAt: string;
+    paidAt: string | null;
+    linkIssued: boolean;
+    linkRevoked: boolean;
+  } | null;
+  /**
+   * 未入金のまま手動 confirm しようとしている状態の警告 (§12-1)。
+   * 手動 confirm 自体は override 契約として許すが、黙って通さない
+   */
+  unpaidConfirmWarning: boolean;
+  /**
+   * 資格喪失の裁定待ち (§12-1)。confirmed 経験あり・現在非 confirmed・未 revoke。
+   * entitlement は裁定まで `confirmed` を返し続ける (§10-1) ため、運営が裁定の
+   * 要否に気づくための導線
+   */
+  entitlementAdjudicationPending: boolean;
 }
 
 interface BoardRow {
@@ -848,19 +873,40 @@ interface BoardRow {
   choiceCodes: string[];
 }
 
-/** 診断ペイロードから一覧セルが要る 2 点だけを取り出す (全文は詳細でのみ返す) */
+/**
+ * 診断ペイロードから一覧セルが要る 2 点だけを取り出す (全文は詳細でのみ返す)。
+ *
+ * schemaVersion 2 で読む先が変わった (docs/50 §5-2):
+ *   - 旧 `typeName` (FamilyPersona 系) は**提供されない**。見出しは
+ *     `reading.tension.title` で組み直す。`synthesis` は段落なので**流用しない** —
+ *     一覧セルに入れると生文の切り出しになり、要約として読めないラベルになる
+ *   - 品質は `answerQuality.insincere` から `guardPassed` へ。ガード該当は診断側で
+ *     受診が成立しないので実データは基本 true だが、契約の自己記述として届くので
+ *     「false なら要確認」で読む。**旧キーのまま放置すると存在しないキーを見て
+ *     ボードの `quality` フィルタが恒久的に空振りする** (§17 の回帰境界)
+ */
 function diagnosisSummary(row: JukuApplicationListRow) {
   if (!row.diagnosis_id) return null;
   const payload = parseAnswers(row.diagnosis_payload);
   const quality = payload.answerQuality;
   const hasQualityFlag =
     typeof quality === 'object' && quality !== null
-      ? Boolean((quality as Record<string, unknown>).insincere)
+      ? (quality as Record<string, unknown>).guardPassed === false
       : false;
+  const reading =
+    typeof payload.reading === 'object' && payload.reading !== null
+      ? (payload.reading as Record<string, unknown>)
+      : {};
+  const tension =
+    typeof reading.tension === 'object' && reading.tension !== null
+      ? (reading.tension as Record<string, unknown>)
+      : {};
+  const heading =
+    typeof tension.title === 'string' && tension.title.trim() ? tension.title.trim() : null;
   return {
     id: row.diagnosis_id,
     takenAt: row.diagnosis_taken_at,
-    typeName: typeof payload.typeName === 'string' ? payload.typeName : null,
+    typeName: heading,
     hasQualityFlag,
     total: row.diagnosis_total ?? 0,
     linkKind: row.diagnosis_link_kind,
@@ -871,6 +917,16 @@ export function toBoardRow(
   row: JukuApplicationListRow,
   /** LINE userId ごとの未突合件数。渡されない経路 (通知・配席) はバッジを使わない */
   unmatchedByLineUser?: Map<string, number>,
+  /**
+   * 決済まわりの一括取得結果 (判断 #22 — 応募ごとの追加照会 = N+1 は予算を圧迫
+   * するので呼び出し側が 1 文で集めて渡す)。渡されない経路は決済列を出さない
+   */
+  paymentContext?: {
+    byTarget: Map<string, PaymentBoardSummary>;
+    confirmedExperienced: Set<string>;
+    /** 決済行が 1 本でも存在する応募 (F13 導入以降の判別。§12-1 の誤警告除外) */
+    paymentExperienced: Set<string>;
+  },
 ): BoardRow {
   const answers = parseAnswers(row.answers);
   const motivation = answerText(answers, 'motivation');
@@ -891,6 +947,8 @@ export function toBoardRow(
   } catch {
     notifications = [];
   }
+
+  const payment = paymentContext?.byTarget.get(row.id) ?? null;
 
   const view: BoardApplication = {
     id: row.id,
@@ -940,6 +998,33 @@ export function toBoardRow(
       ? (unmatchedByLineUser?.get(row.friend_line_user_id) ?? 0)
       : 0,
     notifications,
+    payment: payment
+      ? {
+          id: payment.payment_id,
+          status: payment.status,
+          dueAt: payment.due_at,
+          paidAt: payment.paid_at,
+          linkIssued: payment.link_issued === 1,
+          linkRevoked: payment.link_revoked === 1,
+        }
+      : null,
+    // 入金済み (paid) でない応募を confirmed にしている = override 中。
+    // **決済行が存在する応募だけ警告する** — F13 導入前の confirmed は payments 行が
+    // 無く、除外しないと全件が「未入金で確定」の誤警告になる (payment は live 行だけを
+    // 拾うので paid でも refunded でも「行の存在」は paymentExperienced で見る)
+    unpaidConfirmWarning:
+      row.status === 'confirmed' &&
+      (paymentContext?.paymentExperienced.has(row.id) ?? false) &&
+      payment?.status !== 'paid',
+    // **決済行が存在する応募だけ裁定待ちにする** (同上)。entitlement_revoked_at は
+    // 新規列で全行 NULL のため、除外しないと過去に確定→辞退した応募が一斉に裁定待ちになり
+    // 破壊的操作「受講資格を失わせる」ボタンが並ぶ。entitlement は決済で得るものなので
+    // payments 行の有無が F13 以降の entitlement 対象かの判別になる
+    entitlementAdjudicationPending:
+      row.status !== 'confirmed' &&
+      row.entitlement_revoked_at === null &&
+      (paymentContext?.paymentExperienced.has(row.id) ?? false) &&
+      (paymentContext?.confirmedExperienced.has(row.id) ?? false),
   };
 
   return { raw: row, answers, view, firstChoiceCode: classCodeOf(choices[0]), choiceCodes };
@@ -1245,11 +1330,29 @@ juku.get('/api/juku/applications', async (c) => {
     // 母集団は常に期の全件。募集ラウンドは表示のフィルタであって集計の単位では
     // ない — 席は期で 1 つなので、ラウンドで絞ると他ラウンドが埋めた席が見えなく
     // なり、定員超過の検知が壊れる
-    const rows = cohort
-      ? (await listJukuApplications(c.env.DB, { cohort })).map((row) =>
-          toBoardRow(row, unmatchedByLineUser),
-        )
-      : [];
+    // 決済サマリと confirmed 経験は cohort 分を**各 1 文**で集める (判断 #22)。
+    // 応募ごとに引くと N+1 でサブリクエスト予算を食い潰す
+    const rawRows = cohort ? await listJukuApplications(c.env.DB, { cohort }) : [];
+    const paymentContext = cohort
+      ? {
+          byTarget: new Map(
+            (
+              await listPaymentBoardSummaries(
+                c.env.DB,
+                JUKU_TUITION_PURPOSE,
+                rawRows.map((row) => row.id),
+              )
+            ).map((summary) => [summary.target_id, summary] as const),
+          ),
+          confirmedExperienced: await listConfirmedExperiencedApplicationIds(c.env.DB, cohort),
+          paymentExperienced: await listPaymentExperiencedTargetIds(
+            c.env.DB,
+            JUKU_TUITION_PURPOSE,
+            rawRows.map((row) => row.id),
+          ),
+        }
+      : undefined;
+    const rows = rawRows.map((row) => toBoardRow(row, unmatchedByLineUser, paymentContext));
 
     // サマリーとクラス統計は表示トグルに関係なく重複(旧) を除く (§0-E)
     const summaryScope = rows.filter((row) => !isDuplicateOld(row));
@@ -1323,6 +1426,10 @@ juku.get('/api/juku/applications/:id', async (c) => {
     const [target] = await listJukuApplications(c.env.DB, { id });
     const view = target ? toBoardRow(target).view : null;
 
+    // **GET は純読み取り** (P2)。以前ここでオンデマンド個別照会 (外部 HTTP + DB 書き込み)
+    // を走らせていたが、requireRole の無い GET で副作用を起こすと Cookie 認証 GET の CSRF
+    // (`<img src>`) で誘発できる。§11-5 の照会は画面が詳細を開いた直後に明示的な POST
+    // /api/juku/diagnosis/sync (requireRole 済み) で 1 回叩く形に移した
     const [activityLog, notifications, diagnosis] = await Promise.all([
       listJukuActivityLog(c.env.DB, id),
       listJukuNotificationsForApplication(c.env.DB, id),
@@ -1790,10 +1897,35 @@ juku.post('/api/juku/applications/:id/link-friend', requireRole('owner', 'admin'
       ? []
       : await recordLinkedApplicationFunnel(c, reconciled);
 
+    // §11-8: 紐づけ済み結果の lineUserId が新しい現在値と食い違えば整合記録へ。
+    // 自動で解除はしない (誤操作の訂正かアカウント変更かは人が判断する)
+    const mismatchWarnings: string[] = [];
+    try {
+      const friendRow = await getFriendById(c.env.DB, friend.id);
+      if (friendRow?.line_user_id) {
+        const { flagged } = await flagJukuDiagnosisLineUserMismatch(
+          c.env.DB,
+          id,
+          friendRow.line_user_id,
+        );
+        if (flagged > 0) {
+          mismatchWarnings.push(
+            `紐づけ済みの診断結果 ${flagged} 件が別の LINE アカウントの受診です。整合エラー一覧で確認してください`,
+          );
+        }
+      }
+    } catch (err) {
+      console.error('juku link-friend diagnosis mismatch check error:', err);
+    }
+
     return c.json({
       success: true,
       data: serializeApplicationState(reconciled),
-      warnings: [...(reconcileFailed ? [RECONCILE_WARNING] : []), ...funnelWarnings],
+      warnings: [
+        ...(reconcileFailed ? [RECONCILE_WARNING] : []),
+        ...funnelWarnings,
+        ...mismatchWarnings,
+      ],
     });
   } catch (err) {
     console.error('POST /api/juku/applications/:id/link-friend error:', err);
@@ -1815,6 +1947,11 @@ juku.post('/api/juku/applications/:id/unlink-friend', requireRole('owner', 'admi
     }
     // 解除後は自応募がどの群にも属さないので、再構成の対象は解除前の友だちの群
     const previousFriendId = application.friend_id;
+
+    // §11-8 の lineUserId 不一致検査はここには置かない: 解除後の応募には現在の
+    // line_user_id が無く、比較対象が消えるので検査が空振りになる。付け替えは
+    // link-friend が already_linked で弾いて「解除 → 紐づけ」の 2 手を強制する
+    // ため、訂正は必ず link-friend 側の検査を通って完了する
 
     const { applied } = await setJukuApplicationFriend(c.env.DB, {
       id,
@@ -2060,6 +2197,126 @@ juku.delete('/api/juku/flags', async (c) => {
 
 // ─── 整合エラー (§4.4) ───────────────────────────────────────────────────────
 
+/** C6a の結果不明とみなす claim 経過時間 (§2-3 の 10 分)。自動遷移はしない */
+const RESULT_URL_STALE_MINUTES = 10;
+
+/**
+ * §12-2 の `payments` 4 サブセクション。
+ *
+ * ①未処理イベントは **`legacy_applied` で再処理可否を分ける**: 0 = マーカー設定前に
+ * 失敗し続けた行で作用未実行が確定しているため再処理は安全 / 1 = マーカー後の失敗で
+ * 作用の実行有無が不明なため**拒否**する (リセットすると「作用スキップのまま done」
+ * という成功の痕跡だけが残る)。判定は db 層の CAS が持ち、ここは画面がボタンを
+ * 落とせるようにフラグを返すだけ。
+ */
+async function buildPaymentsIntegrity(db: D1Database) {
+  const [events, integrity, stalls, notifications] = await Promise.all([
+    listUnprocessedStripeEvents(db),
+    listPaymentIntegrityErrors(db),
+    listStalledPayments(db, { now: jstNow() }),
+    listUnresolvedPaymentNotifications(db),
+  ]);
+
+  return {
+    events: events.map((row) => ({
+      id: row.id,
+      stripeEventId: row.stripe_event_id,
+      type: row.event_type,
+      paymentId: row.payment_id,
+      attempts: row.attempts,
+      lastError: row.last_error,
+      processedAt: row.processed_at,
+      legacyApplied: row.legacy_applied === 1,
+      // 作用の実行有無が不明な行は再処理させない (欠落は Stripe ダッシュボードで手当て)
+      reprocessable: row.legacy_applied === 0,
+    })),
+    integrity: integrity.map((row) => ({
+      id: row.id,
+      purpose: row.purpose,
+      targetId: row.target_id,
+      status: row.status,
+      amount: row.amount,
+      dueAt: row.due_at,
+      paidAt: row.paid_at,
+      // 解消 CAS の条件。解析済み JSON から組み直すとキー順・空白差で 409 になる
+      rawError: row.integrity_error,
+      updatedAt: row.updated_at,
+    })),
+    stalls: stalls.map((row) => ({
+      id: row.id,
+      purpose: row.purpose,
+      targetId: row.target_id,
+      status: row.status,
+      dueAt: row.due_at,
+      effectsStatus: row.effects_status,
+      effectsAttempts: row.effects_attempts,
+      effectsError: row.effects_error,
+      applicationStatus: row.application_status,
+      reasons: {
+        expiry: row.stalled_expiry === 1,
+        effectsRunning: row.stalled_effects_running === 1,
+        effectsFailed: row.stalled_effects_failed === 1,
+        held: row.stalled_held === 1,
+        autoWithdraw: row.stalled_auto_withdraw === 1,
+        orphanTarget: row.orphan_target === 1,
+        // 決済行 friend と応募 friend の食い違い。同じ乖離が完了通知の結果 URL
+        // 同梱でも誤送の元になる (payment-effects の三者一致ゲート)
+        friendMismatch: row.friend_mismatch === 1,
+      },
+    })),
+    notifications: notifications.map((row) => ({
+      id: row.id,
+      paymentId: row.payment_id,
+      purpose: row.purpose,
+      targetId: row.target_id,
+      kind: row.kind,
+      result: row.result,
+      failureReason: row.failure_reason,
+      updatedAt: row.updated_at,
+    })),
+  };
+}
+
+/** §12-2 の `diagnosis` キー (整合エラー + 取り込みエラー台帳 + C6a の要対応) */
+async function buildDiagnosisIntegrity(db: D1Database) {
+  const [results, intakeErrors, sendIssues] = await Promise.all([
+    listJukuDiagnosisIntegrityErrors(db),
+    listJukuDiagnosisIntakeErrors(db),
+    listJukuDiagnosisSendIssues(db, {
+      staleBefore: jstOffsetFrom(jstNow(), -RESULT_URL_STALE_MINUTES),
+    }),
+  ]);
+
+  return {
+    results: results.map((row) => ({
+      id: row.id,
+      externalId: row.external_id,
+      lineUserId: row.line_user_id,
+      applicationId: row.application_id,
+      envelopeApplicationId: row.envelope_application_id,
+      takenAt: row.taken_at,
+      receivedAt: row.received_at,
+      rawError: row.integrity_error,
+    })),
+    intakeErrors: intakeErrors.map((row) => ({
+      id: row.id,
+      receivedAt: row.received_at,
+      reason: row.reason,
+      envelopeSummary: row.envelope_summary,
+    })),
+    sendIssues: sendIssues.map((row) => ({
+      id: row.id,
+      externalId: row.external_id,
+      applicationId: row.application_id,
+      state: row.result_url_send_state,
+      attempts: row.result_url_send_attempts,
+      claimedAt: row.result_url_claimed_at,
+      // 'unknown' は人が sent / failed を確定する (push は取消不能なので自動遷移なし)
+      kind: row.issue_kind,
+    })),
+  };
+}
+
 juku.get('/api/juku/integrity', async (c) => {
   try {
     const url = new URL(c.req.url);
@@ -2068,10 +2325,16 @@ juku.get('/api/juku/integrity', async (c) => {
     // 無い期でも integrity が見えること。cohort フィルタも掛けない: 期未割り当て・
     // 期移動の行こそ人が見る必要がある
     const seminar = await listSeminarIntegrityRows(c.env.DB);
+    // payments / diagnosis も cohort で絞らない (§12-2)。target 応募が消えた孤児・
+    // 期未割り当ての行こそ人が見る必要があり、cohort で絞ると検知経路が消える
+    const [payments, diagnosis] = await Promise.all([
+      buildPaymentsIntegrity(c.env.DB),
+      buildDiagnosisIntegrity(c.env.DB),
+    ]);
     if (!cohort) {
       return c.json({
         success: true,
-        data: { cohort: '', applications: [], orphans: [], seminar },
+        data: { cohort: '', applications: [], orphans: [], seminar, payments, diagnosis },
       });
     }
 
@@ -2112,6 +2375,8 @@ juku.get('/api/juku/integrity', async (c) => {
           createdAt: row.created_at,
         })),
         seminar,
+        payments,
+        diagnosis,
       },
     });
   } catch (err) {
@@ -2187,6 +2452,198 @@ async function listSeminarIntegrityRows(db: D1Database): Promise<
  * 「確認済み」マーク (§10 / 判断 #11)。監査ログは持たず、タグにも触らない —
  * 人が判断して手で直す前提のマークで、同期が新しい事象を検知すれば再記録される。
  */
+// ─── 決済 / 診断の整合操作 (§12-2) ───────────────────────────────────────────
+//
+// 解消はすべて **生文字列の CAS**（seminar の rawError と同じ規則）。表示後に
+// 新しい不整合が追記された行を、古い認識のまま消させない。CAS 不成立は 409 +
+// 最新値を返して画面に再確認させる。
+
+/** 整合エラー解消の共通形。expectedError は一覧の rawError をそのまま受ける */
+async function resolveRawErrorCas(
+  c: Context<Env>,
+  clear: (expectedError: string) => Promise<boolean>,
+  latest: () => Promise<string | null>,
+): Promise<Response> {
+  const parsed = await readJsonBody<{ expectedError?: string }>(c);
+  if (!parsed.ok) {
+    return c.json({ success: false, error: 'リクエスト形式が不正です' }, 400);
+  }
+  const expectedError = parsed.body.expectedError;
+  if (typeof expectedError !== 'string' || expectedError === '') {
+    return c.json(
+      { success: false, error: 'expectedError には一覧の rawError をそのまま指定してください' },
+      400,
+    );
+  }
+  if (await clear(expectedError)) {
+    return c.json({ success: true, data: { resolved: true } });
+  }
+  return c.json(
+    {
+      success: false,
+      error: '表示後に新しい不整合が記録されました。内容を確認してから解消してください',
+      data: { rawError: await latest() },
+    },
+    409,
+  );
+}
+
+juku.post('/api/juku/integrity/payments/:id/resolve', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    return await resolveRawErrorCas(
+      c,
+      (expectedError) => clearPaymentIntegrityError(c.env.DB, id, expectedError),
+      async () => (await getPaymentById(c.env.DB, id))?.integrity_error ?? null,
+    );
+  } catch (err) {
+    console.error('POST /api/juku/integrity/payments/:id/resolve error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// 未処理イベントの再処理。**legacy_applied=1 は db 層の CAS が弾く** — 作用の
+// 実行有無が不明な行をリセットすると「作用スキップのまま done」が残る
+juku.post('/api/juku/integrity/payments/events/:id/reprocess', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    if (await resetStripeEventForReprocess(c.env.DB, id)) {
+      return c.json({ success: true, data: { id } });
+    }
+    return c.json(
+      {
+        success: false,
+        error:
+          '再処理できません。作用の実行有無が不明なイベント (legacy) か、既に再処理済みです。欠落の可能性は Stripe ダッシュボードで手当てしてください',
+        code: 'not_reprocessable',
+      },
+      409,
+    );
+  } catch (err) {
+    console.error('POST /api/juku/integrity/payments/events/:id/reprocess error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// 滞留の解除操作。「再試行」(failed の attempts リセット) と「effects 実行」
+// (held → pending = 裁定後の起動) は**別の操作**。混ぜると裁定待ちを自動再開させる
+juku.post('/api/juku/integrity/payments/:id/effects', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    const parsed = await readJsonBody<{ from?: 'failed' | 'held' }>(c);
+    if (!parsed.ok || (parsed.body.from !== 'failed' && parsed.body.from !== 'held')) {
+      return c.json({ success: false, error: 'from には failed か held を指定してください' }, 400);
+    }
+    if (await resetPaymentEffects(c.env.DB, id, parsed.body.from)) {
+      return c.json({ success: true, data: { id } });
+    }
+    return c.json(
+      { success: false, error: '対象の状態が変わっています。一覧を再読み込みしてください', code: 'conflict' },
+      409,
+    );
+  } catch (err) {
+    console.error('POST /api/juku/integrity/payments/:id/effects error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// 通知の結果不明を人が確定する。**自動確定はしない** (LINE push は取消不能)
+juku.post(
+  '/api/juku/integrity/payments/notifications/:id/confirm',
+  requireRole('owner', 'admin'),
+  async (c) => {
+    try {
+      const id = c.req.param('id')!;
+      const parsed = await readJsonBody<{ result?: 'success' | 'failed'; reason?: string }>(c);
+      if (!parsed.ok || (parsed.body.result !== 'success' && parsed.body.result !== 'failed')) {
+        return c.json({ success: false, error: 'result には success か failed を指定してください' }, 400);
+      }
+      const applied = await confirmPaymentNotificationResult(c.env.DB, {
+        notificationId: id,
+        result: parsed.body.result,
+        failureReason: parsed.body.reason ?? null,
+      });
+      if (applied) return c.json({ success: true, data: { id } });
+      return c.json(
+        { success: false, error: '既に確定済みです。一覧を再読み込みしてください', code: 'conflict' },
+        409,
+      );
+    } catch (err) {
+      console.error('POST /api/juku/integrity/payments/notifications/:id/confirm error:', err);
+      return c.json({ success: false, error: 'Internal server error' }, 500);
+    }
+  },
+);
+
+juku.post('/api/juku/integrity/diagnosis/:id/resolve', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const id = c.req.param('id')!;
+    return await resolveRawErrorCas(
+      c,
+      (expectedError) => clearJukuDiagnosisIntegrityError(c.env.DB, id, expectedError),
+      async () => (await getJukuDiagnosisById(c.env.DB, id))?.integrity_error ?? null,
+    );
+  } catch (err) {
+    console.error('POST /api/juku/integrity/diagnosis/:id/resolve error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+juku.post(
+  '/api/juku/integrity/diagnosis/intake-errors/:id/resolve',
+  requireRole('owner', 'admin'),
+  async (c) => {
+    try {
+      const id = c.req.param('id')!;
+      if (await resolveJukuDiagnosisIntakeError(c.env.DB, id)) {
+        return c.json({ success: true, data: { id } });
+      }
+      return c.json({ success: false, error: '既に解消済みです', code: 'conflict' }, 409);
+    } catch (err) {
+      console.error('POST /api/juku/integrity/diagnosis/intake-errors/:id/resolve error:', err);
+      return c.json({ success: false, error: 'Internal server error' }, 500);
+    }
+  },
+);
+
+// C6a の要対応。'sending' の結果不明は人が sent / failed を確定し、attempts 上限
+// 到達は再試行リセットで runner に戻す
+juku.post(
+  '/api/juku/integrity/diagnosis/:id/result-url',
+  requireRole('owner', 'admin'),
+  async (c) => {
+    try {
+      const id = c.req.param('id')!;
+      const parsed = await readJsonBody<{ action?: 'confirm' | 'retry'; result?: 'sent' | 'failed' }>(c);
+      if (!parsed.ok) {
+        return c.json({ success: false, error: 'リクエスト形式が不正です' }, 400);
+      }
+      if (parsed.body.action === 'retry') {
+        if (await resetJukuDiagnosisResultUrlSend(c.env.DB, id)) {
+          return c.json({ success: true, data: { id } });
+        }
+        return c.json({ success: false, error: '対象の状態が変わっています', code: 'conflict' }, 409);
+      }
+      if (
+        parsed.body.action === 'confirm' &&
+        (parsed.body.result === 'sent' || parsed.body.result === 'failed')
+      ) {
+        if (await confirmJukuDiagnosisResultUrlSend(c.env.DB, id, parsed.body.result)) {
+          return c.json({ success: true, data: { id } });
+        }
+        return c.json({ success: false, error: '対象の状態が変わっています', code: 'conflict' }, 409);
+      }
+      return c.json(
+        { success: false, error: 'action には confirm (result 必須) か retry を指定してください' },
+        400,
+      );
+    } catch (err) {
+      console.error('POST /api/juku/integrity/diagnosis/:id/result-url error:', err);
+      return c.json({ success: false, error: 'Internal server error' }, 500);
+    }
+  },
+);
+
 juku.post(
   '/api/juku/integrity/seminar/:id/resolve',
   requireRole('owner', 'admin'),
@@ -2603,6 +3060,7 @@ juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
       syncStatusRaw,
       healthCounts,
       openSeats,
+      paidCount,
     ] = await Promise.all([
       seminarAccountId && cohort
         ? countJukuSeminarRows(c.env.DB, { lineAccountId: seminarAccountId, cohort })
@@ -2628,8 +3086,12 @@ juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
             round,
           })
         : Promise.resolve(null),
-      tagNames
-        ? getTagIdsByNames(c.env.DB, Object.values(tagNames))
+      // 説明会タグに加えて KPI 8 の導線用に `塾<期>_入金済み` も同じ 1 文で引く
+      tagNames || cohort
+        ? getTagIdsByNames(c.env.DB, [
+            ...(tagNames ? Object.values(tagNames) : []),
+            ...(cohort ? [jukuTagName(cohort, 'paid')] : []),
+          ])
         : Promise.resolve(new Map<string, string>()),
       cohort && milestoneAccounts.length > 0
         ? getJukuMilestoneDateBounds(c.env.DB, { lineAccountIds: milestoneAccounts, cohort })
@@ -2640,6 +3102,11 @@ juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
       // 期未割り当ては実効 OA で絞る / integrity は integrity 一覧と同じ全件
       countJukuSeminarHealth(c.env.DB, { lineAccountId: seminarAccountId }),
       cohort ? countJukuOpenSeats(c.env.DB, cohort) : Promise.resolve(0),
+      // KPI 8 決済完了数 (§12-4)。**held を除外しない** — held でも入金は完了して
+      // おり、金額指標を狭めるのは上流ダッシュボード仕様 §4-1 の定義変更に当たる
+      cohort
+        ? countPaidPaymentsForCohort(c.env.DB, JUKU_TUITION_PURPOSE, cohort)
+        : Promise.resolve(0),
     ]);
 
     const seminarLinked = seminarRows > 0;
@@ -2757,6 +3224,7 @@ juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
       rounds,
       seminarLinked,
       seminarAccountId,
+      applicationAccountId,
       funnel: {
         stages,
         // KPI 3' は 1 − 1' の恒等式 (Phase 1 §4-1)。別述語で数えると混在時に食い違う
@@ -2767,6 +3235,10 @@ juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
         attended: (tagNames && tagIds.get(tagNames.attended)) || null,
         notAttended: (tagNames && tagIds.get(tagNames.notAttended)) || null,
         cancelled: (tagNames && tagIds.get(tagNames.cancelled)) || null,
+      },
+      /** KPI 8 のクリック導線 (§12-4)。タグ未作成なら null で導線を出さない */
+      paymentTagIds: {
+        paid: (cohort && tagIds.get(jukuTagName(cohort, 'paid'))) || null,
       },
       daily: { days, series: dailySeries },
       cards: {
@@ -2784,6 +3256,9 @@ juku.get('/api/juku/dashboard', requireRole('owner', 'admin'), async (c) => {
         neverAttended: kpi.neverAttended,
         // 定員・配席は cohort 全体の契約なので round を適用しない
         openSeats,
+        // KPI 8 決済完了数 (§12-4)。クリックで `塾<期>_入金済み` タグ絞り込みへ。
+        // タグ側 (§8-3) は held を除くのでこの数と乖離し得る — 数字の正はカード側
+        paidCount,
       },
       // ゼロ状態ではセッション表を出さない (Phase 1 §6-1 のゼロ状態)
       sessions: seminarLinked
@@ -2987,7 +3462,13 @@ juku.post('/api/juku/intake/confirm-resolve', requireRole('owner', 'admin'), asy
 //
 // 自動確定はしない。どの操作も人の明示的な実行で、履歴に残す。
 
-/** 診断カードが読む JSON は I/F 合意前なので、パースだけしてそのまま返す */
+/**
+ * 診断カードが読む JSON は解釈せずパースだけして返す (構造の正は docs/50 §5-2)。
+ *
+ * schemaVersion 2 では `resultUrl` が **payload ではなく封筒**の項目なので、
+ * 行の列から明示的に載せる — payload だけ返すとカードの「全文を開く」導線が
+ * 恒久的に消える。封筒メタも運営が全量に到達するための材料として添える
+ */
 function serializeDiagnosis(row: JukuDiagnosisRow) {
   return {
     id: row.id,
@@ -3000,6 +3481,13 @@ function serializeDiagnosis(row: JukuDiagnosisRow) {
     linkKind: row.link_kind,
     superseded: Boolean(row.superseded),
     archived: Boolean(row.archived),
+    resultUrl: row.result_url ?? null,
+    schemaVersion: row.schema_version ?? null,
+    engineVersion: row.engine_version ?? null,
+    datasetVersion: row.dataset_version ?? null,
+    respondentDisplayName: row.respondent_display_name ?? null,
+    childGender: row.child_gender ?? null,
+    integrityError: row.integrity_error ?? null,
   };
 }
 
@@ -3011,6 +3499,47 @@ async function currentDiagnosisOf(
   const rows = await listJukuDiagnosisForApplication(db, applicationId);
   return rows.find((row) => row.superseded === 0) ?? null;
 }
+
+// POST /api/juku/diagnosis/sync — 手動更新 / links 画面の「今すぐ同期」(§11-5)
+//
+// lineUserId 直指定と applicationId 経由の両方を受ける (画面によって手元にある
+// 識別子が違う)。定期取得の窓・チェックポイントには影響しない
+juku.post('/api/juku/diagnosis/sync', requireRole('owner', 'admin'), async (c) => {
+  try {
+    const parsed = await readJsonBody<{ lineUserId?: string; applicationId?: string }>(c);
+    if (!parsed.ok) {
+      return c.json({ success: false, error: 'リクエスト形式が不正です' }, 400);
+    }
+    let lineUserId = parsed.body.lineUserId ?? null;
+    if (!lineUserId && parsed.body.applicationId) {
+      const application = await getJukuApplicationById(c.env.DB, parsed.body.applicationId);
+      if (!application) {
+        return c.json({ success: false, error: 'Application not found' }, 404);
+      }
+      const friend = application.friend_id
+        ? await getFriendById(c.env.DB, application.friend_id)
+        : null;
+      lineUserId = friend?.line_user_id ?? null;
+      if (!lineUserId) {
+        return c.json(
+          { success: false, error: 'この応募は友だちに紐づいていないため照会できません' },
+          400,
+        );
+      }
+    }
+    if (!lineUserId) {
+      return c.json({ success: false, error: 'lineUserId または applicationId が必要です' }, 400);
+    }
+
+    // 診断側未設定は「同期した結果 0 件」ではなく skipped として区別して返す —
+    // 画面が「連携が入っていない」と「受診がない」を混同しないため
+    const result = await syncJukuDiagnosisForLineUser(c.env.DB, c.env, lineUserId);
+    return c.json({ success: true, data: result });
+  } catch (err) {
+    console.error('POST /api/juku/diagnosis/sync error:', err);
+    return c.json({ success: false, error: '診断結果の照会に失敗しました' }, 502);
+  }
+});
 
 // GET /api/juku/diagnosis/unmatched — 未突合プール (?archived=1 で対象外処分済み)
 juku.get('/api/juku/diagnosis/unmatched', requireRole('owner', 'admin'), async (c) => {
@@ -3129,6 +3658,19 @@ juku.post('/api/juku/diagnosis/:id/link', requireRole('owner', 'admin'), async (
     // application.friend_id は別人 (または null) を指し得る
     const refreshed = await getJukuApplicationById(c.env.DB, applicationId);
     const warnings = await attachDiagnosisTag(c, refreshed?.friend_id ?? null);
+
+    // C6a (§11-6): docs/50 の「突合成立時」は**手動突合も含む**。ここでの失敗は
+    // 毎分 runner が拾うので、送信結果で紐づけ自体を失敗にはしない
+    try {
+      await sendJukuDiagnosisResultUrlFor(c.env.DB, id, {
+        accessTokenFor: async (lineAccountId) =>
+          (await getLineAccountById(c.env.DB, lineAccountId))?.channel_access_token ??
+          c.env.LINE_CHANNEL_ACCESS_TOKEN,
+      });
+    } catch (err) {
+      console.error('juku-diagnosis C6a inline push (manual link) error:', err);
+    }
+
     return c.json({
       success: true,
       data: {
@@ -3540,6 +4082,8 @@ interface NotificationSendBody {
   type?: unknown;
   templateId?: unknown;
   variables?: unknown;
+  /** 入金締切の暦日。決済リンクを含む当選通知でだけ必須 (§7・繰り上げは自動) */
+  paymentDueAt?: unknown;
 }
 
 /** 3 hash の材料。テストと本送信が同じ関数から作る (ずれたら永久に 409 になる) */
@@ -3565,6 +4109,9 @@ function readVariables(raw: unknown): Record<string, string> | null {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof value !== 'string') return null;
+    // 自動変数は手入力で上書きさせない。展開は手入力を後勝ちで重ねるので、
+    // payment_url が混ざると発行済みの決済 URL が呼び出し側の値に化ける
+    if ((AUTO_VARIABLE_KEYS as readonly string[]).includes(key)) continue;
     out[key] = value;
   }
   return out;
@@ -3599,6 +4146,18 @@ function validateTemplateInput(
       error: `繰り上げ当選の文面では ${forbidden.map((k) => `{{${k}}}`).join(', ')} を使えません。期限は「ご連絡から 48 時間以内」の相対表現にしてください`,
       code: 'forbidden_variable',
       data: { forbidden },
+    };
+  }
+
+  // 許可リスト方式 (判断 #7)。落選・補欠の文面に ¥98,000 の決済リンクが
+  // 載る事故を、run を切る前にここで落とす
+  const restricted = restrictedVariablesIn(type, template.message_content);
+  if (restricted.length > 0) {
+    return {
+      success: false,
+      error: `この通知種別の文面では ${restricted.map((k) => `{{${k}}}`).join(', ')} を使えません。決済リンクは当選・繰り上げ当選の文面でのみ使えます`,
+      code: 'restricted_variable',
+      data: { restricted },
     };
   }
 
@@ -3643,6 +4202,135 @@ function renderForTargets(
   return { rendered, missing };
 }
 
+/** 発行できなかった事由を、通知行の失敗理由と画面表示に使う文へ写像する */
+const PAYMENT_ISSUE_FAILURE_TEXT: Record<PaymentIssueRejection, string> = {
+  application_not_found: '応募が見つからないため決済リンクを発行できませんでした',
+  status_not_payable: '支払対象外の応募状態のため決済リンクを発行できませんでした',
+  duplicate_application: '重複マークされた応募のため決済リンクを発行できませんでした',
+  friend_not_linked: 'LINE 未紐づけのため決済リンクを発行できませんでした',
+  purpose_unavailable: '決済商品マスタが未設定のため決済リンクを発行できませんでした',
+  due_at_required: '入金期限が未指定のため決済リンクを発行できませんでした',
+  due_at_invalid: '入金期限の形式が不正なため決済リンクを発行できませんでした',
+  // 一括送信で年を打ち間違えた場合など。**宛先ごとに止まる**ので、期の全当選者へ
+  // 「発行した瞬間に失効しているリンク」を配る事故にはならない (P1-RT3)
+  due_at_past: '入金期限が過去の日時のため決済リンクを発行できませんでした',
+  due_at_conflict:
+    '既に別の期限で有効な決済があるため発行できませんでした (期限の変更は延長操作から)',
+};
+
+/**
+ * §7 の決済リンク送付フック。宛先ごとの発行・実 URL での再レンダリング・push
+ * 直前の再確認・取消補償をここにまとめ、宛先ループ (juku-notifier) には決済
+ * ドメインを持ち込まない。
+ *
+ * どのフックも例外を投げない — 1 宛先の後始末の失敗で残りの宛先の送信まで
+ * 巻き添えにしない。失敗した決済行は pending のまま残り、管理操作で回収できる。
+ */
+function buildPaymentLinkHooks(
+  c: Context<Env>,
+  input: {
+    ctx: NotificationContext;
+    type: JukuNotificationTypeCode;
+    template: { message_type: string; message_content: string };
+    variables: Record<string, string>;
+    /** 当選 = 管理者が指定した入金締切。繰り上げ = null (発行時 +48h の暫定値) */
+    dueAt: string | null;
+    workerUrl: string;
+  },
+): PaymentLinkHooks {
+  const db = c.env.DB;
+  // 応募行は選考ボードの読み込みで既に手元にある。宛先ごとに引き直すと
+  // サブリクエストが宛先数だけ増え、判断 #24 の上限を無駄に食う
+  const rowById = new Map(input.ctx.rows.map((row) => [row.raw.id, row.raw]));
+
+  return {
+    async issue(application) {
+      try {
+        const row = rowById.get(application.id);
+        if (!row) {
+          return { ok: false, reason: PAYMENT_ISSUE_FAILURE_TEXT.application_not_found };
+        }
+        // 無効化されたリンクはトークンが同じまま復活しないので、発行せず落とす。
+        // 無効化中の URL を本文に載せない (§7)
+        const existing = await getPaymentLinkByTarget(db, JUKU_TUITION_PURPOSE, application.id);
+        if (existing?.revoked) {
+          return { ok: false, reason: '決済リンクが無効化されているため送信できませんでした' };
+        }
+
+        const issued = await issueJukuTuitionPaymentForApplication(db, row, {
+          dueAt: input.dueAt,
+        });
+        if (!issued.ok) {
+          return { ok: false, reason: PAYMENT_ISSUE_FAILURE_TEXT[issued.reason] };
+        }
+        return {
+          ok: true,
+          paymentId: issued.payment.id,
+          paymentUrl: paymentLinkUrl(input.workerUrl, issued.link.token),
+          created: issued.created,
+        };
+      } catch (err) {
+        console.error('juku notification: payment issue failed:', err);
+        return { ok: false, reason: '決済リンクの発行に失敗しました' };
+      }
+    },
+
+    render(application, paymentUrl) {
+      const result = renderTemplate(input.template.message_type, input.template.message_content, {
+        ...buildAutoVariables(application, input.ctx.classStats, paymentUrl),
+        ...input.variables,
+      });
+      return result.ok && result.rendered.missing.length === 0 ? result.rendered : null;
+    },
+
+    async isSendable(paymentId) {
+      try {
+        const payment = await getPaymentById(db, paymentId);
+        if (!payment) return false;
+        if (payment.status !== 'pending' && payment.status !== 'paid') return false;
+        const link = await getPaymentLinkByTarget(db, payment.purpose, payment.target_id);
+        return link !== null && !link.revoked;
+      } catch (err) {
+        // 確認できないまま送るより送らない方へ倒す。トークンは不変なので、
+        // §12-1 の個別送信で同じ URL を送り直せる
+        console.error('juku notification: payment liveness check failed:', err);
+        return false;
+      }
+    },
+
+    async syncDueAt(paymentId, deadline) {
+      try {
+        await updatePaymentDueAt(db, paymentId, deadline);
+      } catch (err) {
+        // 失敗は暫定値 (発行時 +48h) 残置。数分早いだけの安全側に倒れる (§7)
+        console.error('juku notification: payment due_at sync failed:', err);
+      }
+    },
+
+    async cancel(paymentId, applicationId) {
+      try {
+        const canceled = await cancelPaymentIfUndelivered(db, {
+          paymentId,
+          applicationId,
+          notificationType: input.type,
+        });
+        if (!canceled) return;
+
+        // 取消できた行に Session が残っていると、不変トークン経由で並行発行された
+        // Session が取消後も支払可能なまま残る (§6-1)
+        const payment = await getPaymentById(db, paymentId);
+        if (!payment?.stripe_session_id) return;
+        const stripeClient = resolveStripeClient(c.env);
+        if (!stripeClient) return;
+        await stripeClient.expireCheckoutSession(payment.stripe_session_id);
+      } catch (err) {
+        // expire 失敗はログのみ。支払われても §5-4 の 2 段 CAS が held で受ける
+        console.error('juku notification: payment cancel compensation failed:', err);
+      }
+    },
+  };
+}
+
 // POST /api/juku/notifications/test — テスト送信 (成功時に 3 hash を保存)
 juku.post('/api/juku/notifications/test', requireRole('owner', 'admin'), async (c) => {
   try {
@@ -3679,9 +4367,16 @@ juku.post('/api/juku/notifications/test', requireRole('owner', 'admin'), async (
     // それも無ければ変数なしで描く (この段階では ⑤ に進めないので実害はない)
     const sample = classified.sendable[0] ?? classified.targets[0] ?? null;
     const rendering = renderTemplate(template.message_type, template.message_content, {
+      // テスト送信では決済を発行しない (判断 #9)。payment_url はプレースホルダ
       ...(sample
         ? buildAutoVariables(sample, ctx.classStats)
-        : { name: '', class: '', classTime: '', classSchedule: '' }),
+        : {
+            name: '',
+            class: '',
+            classTime: '',
+            classSchedule: '',
+            payment_url: PAYMENT_URL_PLACEHOLDER,
+          }),
       ...variables,
     });
     if (!rendering.ok) {
@@ -3844,6 +4539,40 @@ juku.post('/api/juku/notifications/send', requireRole('owner', 'admin'), async (
     const invalid = validateTemplateInput(template, type, variables);
     if (invalid) return c.json(invalid, 400);
 
+    // §7。決済リンクを差し込む文面のときだけ発行フローに乗せる (裁定 — M-A4)。
+    // 当選は入金締切の暦日が業務入力で、自動計算の根拠がデータモデルに無い。
+    // 繰り上げは発行時 +48h の暫定値を入れて送信成功後に実期限へ寄せる
+    const withPaymentLink = usesPaymentUrl(template.message_content);
+    let paymentDueAt: string | null = null;
+    if (withPaymentLink && type === 'accepted') {
+      if (typeof body.paymentDueAt !== 'string' || !body.paymentDueAt.trim()) {
+        return c.json(
+          {
+            success: false,
+            error: '決済リンクを含む当選通知には入金期限 (paymentDueAt) の指定が必要です',
+            code: 'payment_due_at_required',
+          },
+          400,
+        );
+      }
+      paymentDueAt = normalizeDueAt(body.paymentDueAt);
+      if (!paymentDueAt) {
+        return c.json(
+          { success: false, error: '入金期限の形式が不正です', code: 'payment_due_at_invalid' },
+          400,
+        );
+      }
+      // 過去日は**ルート冒頭で 400 にする** (P2)。宛先ごとの due_at_past failure だと、年の
+      // 打ち間違えで期の全当選者に「発行した瞬間に失効するリンク」を配ろうとして全件 failed
+      // になり運用が止まる。送信を始める前に気づかせる (発行 API と同じ規則)
+      if (paymentDueAt <= jstNow()) {
+        return c.json(
+          { success: false, error: '入金期限が過去の日時です', code: 'payment_due_at_past' },
+          400,
+        );
+      }
+    }
+
     const { classified, payload } = buildTypeSummary(ctx, type);
 
     // ② 当選系は期内の定員超過ゼロが前提 (spec §7.4.2)
@@ -3928,7 +4657,7 @@ juku.post('/api/juku/notifications/send', requireRole('owner', 'admin'), async (
       );
     }
 
-    const { outcomes, abortedByCapacity } = await executeNotificationSend(
+    const { outcomes, abortedByCapacity, abortedByLimit } = await executeNotificationSend(
       { DB: c.env.DB, LINE_CHANNEL_ACCESS_TOKEN: c.env.LINE_CHANNEL_ACCESS_TOKEN },
       {
         runId: claim.run.id,
@@ -3945,12 +4674,22 @@ juku.post('/api/juku/notifications/send', requireRole('owner', 'admin'), async (
           application: target.application,
           rendered: target.rendered,
         })),
+        payment: withPaymentLink
+          ? buildPaymentLinkHooks(c, {
+              ctx,
+              type,
+              template,
+              variables,
+              dueAt: paymentDueAt,
+              workerUrl: c.env.WORKER_URL || new URL(c.req.url).origin,
+            })
+          : undefined,
       },
     );
 
-    // 送信中に定員超過を検知して打ち切った run は、残りが未着手のまま残るので
-    // 完了評価では閉じられない。ここで failed に確定させ、次の送信を塞がない
-    if (abortedByCapacity.length > 0) {
+    // 打ち切った run は残りが未着手のまま残るので完了評価では閉じられない。
+    // ここで failed に確定させ、次の送信を塞がない (未着手は再送信で継続する)
+    if (abortedByCapacity.length > 0 || abortedByLimit) {
       await finalizeJukuNotificationRun(c.env.DB, claim.run.id, 'failed');
     }
     const evaluated = await evaluateNotificationRun(c.env.DB, claim.run);
@@ -3958,8 +4697,12 @@ juku.post('/api/juku/notifications/send', requireRole('owner', 'admin'), async (
       success: true,
       data: {
         runId: claim.run.id,
-        runStatus: abortedByCapacity.length > 0 ? 'failed' : (evaluated.finalized ?? 'running'),
+        runStatus:
+          abortedByCapacity.length > 0 || abortedByLimit
+            ? 'failed'
+            : (evaluated.finalized ?? 'running'),
         abortedByCapacity,
+        abortedByLimit,
         outcomes,
         counts: {
           success: outcomes.filter((o) => o.result === 'success').length,
@@ -4176,5 +4919,372 @@ juku.post('/api/juku/applications/:id/alt-contact', requireRole('owner', 'admin'
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });
+
+// ─── 受講資格 (§10 — 診断連携の CRM 側) ──────────────────────────────────────
+//
+// 開放可否の照会 (entitlement) は診断側からのサーバ間呼び出し。管理 API キーでは
+// なく専用の共有 Bearer を 2 世代併存で受ける (無停止ローテーション — docs/51 §6)
+// ため、auth ミドルウェアは GET のみ素通しにしてここで検証する。
+
+type EntitlementStatus = 'none' | 'confirmed' | 'revoked';
+type EntitlementBasis = 'result' | 'application';
+type EntitlementTokenGeneration = 'current' | 'previous';
+
+/**
+ * Bearer を 2 世代と定数時間で突き合わせ、一致した世代を返す (判断 #16)。
+ *
+ * Workers に timingSafeEqual が無いので HMAC でダイジェスト化して
+ * `crypto.subtle.verify` に比較させる。**ブラインド鍵はリクエストごとの乱数** —
+ * 固定鍵だとダイジェストが決定的になり、比較そのものが照合オラクルになる。
+ */
+async function verifyEntitlementBearer(
+  env: { ENTITLEMENT_TOKEN_CURRENT?: string; ENTITLEMENT_TOKEN_PREVIOUS?: string },
+  authHeader: string | undefined,
+): Promise<EntitlementTokenGeneration | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const presented = authHeader.slice('Bearer '.length).trim();
+  if (!presented) return null;
+
+  const encoder = new TextEncoder();
+  const blindingKey = await crypto.subtle.importKey(
+    'raw',
+    crypto.getRandomValues(new Uint8Array(32)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  );
+  const presentedDigest = await crypto.subtle.sign(
+    'HMAC',
+    blindingKey,
+    encoder.encode(presented),
+  );
+
+  // 未設定の世代は常に不一致。空文字の env と空の Bearer を一致させない
+  const matches = async (expected: string | undefined): Promise<boolean> =>
+    expected
+      ? crypto.subtle.verify('HMAC', blindingKey, presentedDigest, encoder.encode(expected))
+      : false;
+
+  // 両世代を必ず評価する。短絡すると「current で落ちた」と「両方で落ちた」の
+  // 時間差からどちらが現行かが漏れる
+  const [isCurrent, isPrevious] = await Promise.all([
+    matches(env.ENTITLEMENT_TOKEN_CURRENT),
+    matches(env.ENTITLEMENT_TOKEN_PREVIOUS),
+  ]);
+  if (isCurrent) return 'current';
+  if (isPrevious) return 'previous';
+  return null;
+}
+
+/**
+ * 判定基準の応募に対する開放可否 (§10-1 の 3・4)。
+ *
+ * 共通照合条件 (応募の現在の LINE アカウント == 照会の lineUserId) を先に通す。
+ * 判定は confirmed の **経験**ベース — 確定後の辞退が資格喪失に当たるかは運営の
+ * 裁定事項で、裁定前に完全版を自動失効させない (§10-1 の宣言)。
+ */
+async function decideEntitlementStatus(
+  db: D1Database,
+  application: JukuApplicationRow | null,
+  lineUserId: string,
+): Promise<{ status: EntitlementStatus; lineUserIdMatched: boolean | null }> {
+  // 判定基準の応募が無ければ照合そのものが起きない。false と潰すと監査ログで
+  // 「本人不一致」と「そもそも紐づけなし」が区別できなくなる
+  if (!application) return { status: 'none', lineUserIdMatched: null };
+
+  const friend = application.friend_id ? await getFriendById(db, application.friend_id) : null;
+  const matched = !!friend?.line_user_id && friend.line_user_id === lineUserId;
+  if (!matched) return { status: 'none', lineUserIdMatched: false };
+
+  const reached = await reachedStatusesOf(db, application.id, application.status);
+  if (!reached.includes('confirmed')) return { status: 'none', lineUserIdMatched: true };
+
+  return {
+    status: application.entitlement_revoked_at ? 'revoked' : 'confirmed',
+    lineUserIdMatched: true,
+  };
+}
+
+// GET /api/juku/entitlement — 開放可否の照会 (docs/50 §5-3 契約)
+juku.get('/api/juku/entitlement', async (c) => {
+  const noStore = { 'Cache-Control': 'no-store' };
+  try {
+    const generation = await verifyEntitlementBearer(c.env, c.req.header('Authorization'));
+    if (!generation) {
+      // 拒否も監査に残す。診断側が古いトークンのまま配備されると、ログが無ければ
+      // 「完全版が開かない」問い合わせが来るまで誰も気づけない (トークン値は書かない)
+      console.warn(
+        JSON.stringify({
+          event: 'juku.entitlement.unauthorized',
+          at: jstNow(),
+          hasAuthorizationHeader: !!c.req.header('Authorization'),
+        }),
+      );
+      return c.json({ error: 'unauthorized' }, 401, noStore);
+    }
+
+    const externalId = (c.req.query('externalId') ?? '').trim();
+    const jukuApplicationId = (c.req.query('jukuApplicationId') ?? '').trim();
+    const lineUserId = (c.req.query('lineUserId') ?? '').trim();
+
+    // lineUserId は両 basis 共通の照合条件。欠けたまま none を返すと診断側の
+    // 呼び出し不備が「完全版が開かない」症状に化けて誰も気づけない
+    if (!lineUserId) return c.json({ error: 'lineUserId is required' }, 400, noStore);
+    if (!externalId && !jukuApplicationId) {
+      return c.json({ error: 'externalId or jukuApplicationId is required' }, 400, noStore);
+    }
+
+    const diagnosis = externalId
+      ? await getJukuDiagnosisByExternalId(c.env.DB, externalId)
+      : null;
+
+    let basis: EntitlementBasis;
+    let application: JukuApplicationRow | null = null;
+    if (diagnosis) {
+      // 取り込み済みなら常に result 基準。archived (対象外処分済み) と紐づけなしは
+      // 「判定基準の応募を持たない」= none であって、application 基準の暫定判定へは
+      // 落とさない — 暫定判定は「未取り込みの場合に限り」(docs/50 §5-3)。落とすと
+      // 処分済み・解除済みの結果が応募の権利で救済されてしまう
+      basis = 'result';
+      if (!diagnosis.archived && diagnosis.application_id) {
+        application = await getJukuApplicationById(c.env.DB, diagnosis.application_id);
+      }
+    } else {
+      basis = 'application';
+      if (jukuApplicationId) {
+        application = await getJukuApplicationById(c.env.DB, jukuApplicationId);
+      }
+    }
+
+    const { status, lineUserIdMatched } = await decideEntitlementStatus(
+      c.env.DB,
+      application,
+      lineUserId,
+    );
+    // none は応募の存在も期も明かさない (未知 ID との区別を作らない)
+    const resolved = status === 'none' ? null : application;
+
+    // アクセス監査 (§10-1・docs/50 §10)。**トークン値と lineUserId 生値は書かない**
+    // — lineUserId は照合結果の bool だけを残す
+    console.log(
+      JSON.stringify({
+        event: 'juku.entitlement',
+        at: jstNow(),
+        tokenGeneration: generation,
+        externalId: externalId || null,
+        jukuApplicationId: jukuApplicationId || null,
+        resolvedApplicationId: resolved?.id ?? null,
+        basis,
+        status,
+        lineUserIdMatched,
+      }),
+    );
+
+    return c.json(
+      {
+        status,
+        basis,
+        cohort: resolved?.cohort ?? null,
+        jukuApplicationId: resolved?.id ?? null,
+      },
+      200,
+      noStore,
+    );
+  } catch (err) {
+    console.error('GET /api/juku/entitlement error:', err);
+    return c.json({ error: 'internal_error' }, 500, noStore);
+  }
+});
+
+// ─── 資格喪失の裁定 (§10-2) ──────────────────────────────────────────────────
+
+async function adjudicateEntitlementRoute(c: Context<Env>, action: 'revoke' | 'restore') {
+  try {
+    const id = c.req.param('id')!;
+    const parsed = await readJsonBody<{ reason?: unknown; expectedRev?: unknown }>(c);
+    if (!parsed.ok) return c.json(BAD_BODY, 400);
+
+    const reason = typeof parsed.body.reason === 'string' ? parsed.body.reason.trim() : '';
+    const expectedRev =
+      typeof parsed.body.expectedRev === 'string' ? parsed.body.expectedRev : '';
+    if (!reason) return c.json({ success: false, error: '理由は必須です' }, 400);
+    if (!expectedRev) return c.json({ success: false, error: 'expectedRev は必須です' }, 400);
+
+    const application = await getJukuApplicationById(c.env.DB, id);
+    if (!application) {
+      return c.json({ success: false, error: 'Application not found' }, 404);
+    }
+
+    // revoked の意味は「一度 confirmed になった後に資格を失った」(docs/50 §5-3)。
+    // 経験の無い応募に立てても entitlement は none のままで、台帳にだけ裁定が残る。
+    //
+    // **回復側には課さない**: 判断 #17 のとおり activity_log は欠落し得る。確定 →
+    // 辞退 → 剥奪まで進んだ応募のログが失われると、経験を再導出できず回復が
+    // 恒久的に閉じてしまう。剥奪が済んでいること自体 (下の not_revoked) が
+    // 「一度は経験があった」の十分な証跡になる
+    if (action === 'revoke') {
+      const reached = await reachedStatusesOf(c.env.DB, application.id, application.status);
+      if (!reached.includes('confirmed')) {
+        return c.json(
+          {
+            success: false,
+            error: '受講確定の経験がない応募には資格喪失の裁定を記録できません',
+            code: 'not_confirmed',
+          },
+          400,
+        );
+      }
+    }
+
+    if (action === 'revoke' && application.entitlement_revoked_at) {
+      return c.json(
+        { success: false, error: '既に資格喪失として裁定済みです', code: 'already_revoked' },
+        409,
+      );
+    }
+    if (action === 'restore' && !application.entitlement_revoked_at) {
+      return c.json(
+        { success: false, error: '資格喪失の裁定がありません', code: 'not_revoked' },
+        409,
+      );
+    }
+
+    const { applied } = await adjudicateJukuEntitlement(c.env.DB, {
+      applicationId: id,
+      expectedRev,
+      action,
+      reason,
+      actor: actorOf(c),
+    });
+    if (!applied) {
+      return c.json(
+        {
+          success: false,
+          error: '他の操作と競合しました。最新の状態を確認してから再実行してください',
+          code: 'conflict',
+        },
+        409,
+      );
+    }
+
+    const latest = await getJukuApplicationById(c.env.DB, id);
+    return c.json({
+      success: true,
+      data: {
+        id,
+        rev: latest?.rev ?? null,
+        entitlementRevokedAt: latest?.entitlement_revoked_at ?? null,
+        entitlementRevokedReason: latest?.entitlement_revoked_reason ?? null,
+      },
+    });
+  } catch (err) {
+    console.error(`POST /api/juku/applications/:id/entitlement-${action} error:`, err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+}
+
+// 資格喪失の裁定履歴 (§12-3 の運用画面)。応募単位 / cohort 全体の両方を返す
+juku.get(
+  '/api/juku/applications/:id/entitlement-adjudications',
+  requireRole('owner', 'admin'),
+  async (c) => {
+    try {
+      const rows = await listJukuEntitlementAdjudications(c.env.DB, {
+        applicationId: c.req.param('id')!,
+      });
+      return c.json({
+        success: true,
+        data: {
+          adjudications: rows.map((row) => ({
+            id: row.id,
+            action: row.action,
+            reason: row.reason,
+            actorName: row.actor_name,
+            createdAt: row.created_at,
+          })),
+        },
+      });
+    } catch (err) {
+      console.error('GET /api/juku/applications/:id/entitlement-adjudications error:', err);
+      return c.json({ success: false, error: 'Internal server error' }, 500);
+    }
+  },
+);
+
+juku.post(
+  '/api/juku/applications/:id/entitlement-revoke',
+  requireRole('owner', 'admin'),
+  (c) => adjudicateEntitlementRoute(c, 'revoke'),
+);
+
+juku.post(
+  '/api/juku/applications/:id/entitlement-restore',
+  requireRole('owner', 'admin'),
+  (c) => adjudicateEntitlementRoute(c, 'restore'),
+);
+
+// ─── 診断案内ハンドオフリンクの発行 (§10-3) ──────────────────────────────────
+
+const HANDOFF_FAILURE_MESSAGE: Record<HandoffTokenFailureCode, string> = {
+  signing_kid_not_configured: '診断案内の署名鍵 (kid) が設定されていません',
+  signing_secrets_not_configured: '診断案内の署名秘密が設定されていません',
+  signing_secrets_invalid: '診断案内の署名秘密の形式が不正です',
+  signing_secret_not_found: '設定された kid に対応する署名秘密がありません',
+  liff_id_not_configured: '診断 LIFF ID が設定されていません',
+};
+
+// POST /api/juku/applications/:id/handoff-link — 結合検証用の発行 API。
+// F6 (応募完了メッセージへの自動組み込み) は診断公開トラック (§10-3・§16)
+juku.post(
+  '/api/juku/applications/:id/handoff-link',
+  requireRole('owner', 'admin'),
+  async (c) => {
+    try {
+      const id = c.req.param('id')!;
+      const application = await getJukuApplicationById(c.env.DB, id);
+      if (!application) {
+        return c.json({ success: false, error: 'Application not found' }, 404);
+      }
+
+      // 未紐づけ応募には送信不可 (docs/50 C3)。lineUserId クレームは応募の
+      // **現在の**紐づけから採る — リクエスト入力を受けると訂正前の旧アカウントに
+      // 権利が残る (docs/50 §4-4)
+      const friend = application.friend_id
+        ? await getFriendById(c.env.DB, application.friend_id)
+        : null;
+      if (!friend?.line_user_id) {
+        return c.json(
+          {
+            success: false,
+            error: 'LINE の友だちと紐づいていない応募には診断案内を発行できません',
+            code: 'friend_required',
+          },
+          400,
+        );
+      }
+
+      const issued = await issueJukuHandoffToken(c.env, {
+        lineUserId: friend.line_user_id,
+        jukuApplicationId: application.id,
+        cohort: application.cohort,
+      });
+      if (!issued.ok) {
+        return c.json(
+          { success: false, error: HANDOFF_FAILURE_MESSAGE[issued.code], code: issued.code },
+          503,
+        );
+      }
+
+      // トークン値はログに出さない (§10-3)。URL は応答でだけ運営に渡す
+      return c.json({
+        success: true,
+        data: { url: issued.url, expiresAt: issued.expiresAt, kid: issued.kid },
+      });
+    } catch (err) {
+      console.error('POST /api/juku/applications/:id/handoff-link error:', err);
+      return c.json({ success: false, error: 'Internal server error' }, 500);
+    }
+  },
+);
 
 export { juku };

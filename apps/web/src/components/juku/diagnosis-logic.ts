@@ -1,26 +1,26 @@
 import type { JukuDiagnosisResultView } from '@/lib/api'
 
-// 診断カード (screens §2-3) が読む値の取り出し。
+// 診断カード (screens §2-3) が読む値の取り出し —— **schemaVersion 2** (docs/50 §5-2)。
 //
-// **payload の JSON スキーマは I/F 合意 (spec §12-2) 待ち**。したがってここでは
-// 「あるものだけ読む」= ブロック単位のオプショナル描画に必要な形へ落とすだけで、
-// 値域・軸定義・件数を決め打ちしない (screens §2-3 の必須度 3 値と縮退規則):
-//   必須     typeName / tags        — 無ければカード自体が成立しないので「診断結果」表記へ
-//   強く要求 tension                — 無ければブロックごと落とす
-//   要求     title・summary / measures / 上位校
-//   任意     理由 3 種 / 品質フラグ内訳 / 結果詳細 URL
+// v2 で payload の骨格が入れ替わった。旧 FamilyPersona 系 (typeName・tags・
+// measures「4 つのものさし」・topSchools) は**提供されない**ので読まない。
+// 後方互換は不要 (実データ 0 件のうちに更改する — 実装要件定義書 §11-7)。
 //
-// 読んでいるキー (I/F 合意時にこの一覧を突き合わせる):
-//   typeName, title, summary, tags[], tension.title, tension.body,
-//   measures[].{label,leftLabel,rightLabel,readout,position|value+min+max},
-//   topSchools[].{name|school.name, fitLabel|fitLabel.label,
-//                 matchReasons[], mismatchReasons[], cautionReasons[]},
-//   answerQuality.{insincere, answeredCount, totalCount, straightLineRate,
-//                  reverseContradiction},
-//   resultUrl
+// 読んでいるキー (docs/50 §5-2 の契約と 1:1):
+//   reading.childCards[].{title,body,quote.{questionText,answerLabel}}
+//   reading.familyCards[]  (同構造)
+//   reading.cautionCards[].{title,body,subject}
+//   reading.highlightChoices[] / reading.synthesis / reading.tension.{title,body}
+//   reading.coverage
+//   candidates[].{rank,schoolName,fitScore,fitLabel,reasonText,cautions[],questions[]}
+//   rawAnswers.{<question_id>: 1〜5}   — 80 問。折りたたみで**全量**出す (判断 #13)
+//   importanceChoiceIds[] / zipcode / maxCommuteMinutes
+//   answerQuality.{guardPassed,answeredCount,totalCount}
+//
+// **fitScore は読み出すが表示しない** (§11-7)。保持はするが運営に数値を見せると
+// 応募者間の比較に使われるため。
 
-const MAX_TAGS = 3
-/** 上位校は 5 件まで (提供件数が 5 未満ならある分だけ — screens §2-3) */
+/** 上位校は 5 件まで (提供件数が 5 未満ならある分だけ — docs/50 §5-2) */
 const MAX_SCHOOLS = 5
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -37,75 +37,92 @@ function asTextList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
-export type DiagnosisMeasure = {
-  label: string | null
-  leftLabel: string | null
-  rightLabel: string | null
-  /** 実語彙の読み (「しっかり探究」等)。バーが引けなくてもこれだけで意味が通る */
-  readout: string | null
-  /** 0〜1 に正規化できたときだけバーを描く。軸の値域は I/F 未確定なので推測しない */
-  position: number | null
+/** 読み解きカード 1 枚 (childCards / familyCards)。引用は任意 */
+export type DiagnosisReadingCard = {
+  title: string | null
+  body: string | null
+  quote: { questionText: string | null; answerLabel: string | null } | null
+}
+
+/** 注意カード。subject で「お子さま / ご家庭 / どちらでもない」を出し分ける */
+export type DiagnosisCautionCard = {
+  title: string | null
+  body: string | null
+  subject: 'child' | 'family' | 'neutral' | null
 }
 
 export type DiagnosisSchool = {
+  rank: number | null
   name: string
+  /** 4 段階の相対ラベル。**fitScore 数値は意図的に持たない** (§11-7) */
   fitLabel: string | null
-  matchReasons: string[]
-  mismatchReasons: string[]
-  cautionReasons: string[]
+  reasonText: string | null
+  cautions: string[]
+  questions: string[]
 }
 
 export type DiagnosisQuality = {
-  insincere: boolean
-  /** 内訳。来なければ空 = ⚠ 判定値のみの表示に縮退する */
+  /** 診断側の品質ガード。false = 要確認 (実データは基本 true — docs/50 §5-2) */
+  guardPassed: boolean
   details: Array<{ label: string; value: string }>
 }
 
 export type DiagnosisCardData = {
-  typeName: string | null
-  title: string | null
-  summary: string | null
-  tags: string[]
+  synthesis: string | null
   tension: { title: string | null; body: string | null } | null
-  measures: DiagnosisMeasure[]
+  coverage: string | null
+  highlightChoices: string[]
+  childCards: DiagnosisReadingCard[]
+  familyCards: DiagnosisReadingCard[]
+  cautionCards: DiagnosisCautionCard[]
   schools: DiagnosisSchool[]
+  /** 80 問の生回答を宣言順で。折りたたみに**全量**出す (判断 #13) */
+  rawAnswers: Array<{ questionId: string; value: string }>
+  importanceChoiceIds: string[]
+  zipcode: string | null
+  maxCommuteMinutes: number | null
   quality: DiagnosisQuality | null
-  resultUrl: string | null
 }
 
-/** value + min + max、または 0〜1 の position が来たときだけ位置を出す */
-function measurePosition(entry: Record<string, unknown>): number | null {
-  const position = entry.position
-  if (typeof position === 'number' && Number.isFinite(position) && position >= 0 && position <= 1) {
-    return position
-  }
-  const { value, min, max } = entry
-  if (
-    typeof value === 'number' &&
-    typeof min === 'number' &&
-    typeof max === 'number' &&
-    max > min
-  ) {
-    const ratio = (value - min) / (max - min)
-    return Math.min(1, Math.max(0, ratio))
-  }
-  return null
-}
-
-function readMeasures(value: unknown): DiagnosisMeasure[] {
+function readReadingCards(value: unknown): DiagnosisReadingCard[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((raw) => {
     const entry = asRecord(raw)
     if (!entry) return []
-    const measure: DiagnosisMeasure = {
-      label: asText(entry.label) ?? asText(entry.name) ?? asText(entry.axis),
-      leftLabel: asText(entry.leftLabel),
-      rightLabel: asText(entry.rightLabel),
-      readout: asText(entry.readout) ?? asText(entry.text),
-      position: measurePosition(entry),
-    }
-    // 軸名も読みも無ければ 4 行のバーとして意味を成さない
-    return measure.label || measure.readout ? [measure] : []
+    const title = asText(entry.title)
+    const body = asText(entry.body)
+    if (!title && !body) return []
+    const quoteEntry = asRecord(entry.quote)
+    const questionText = asText(quoteEntry?.questionText)
+    const answerLabel = asText(quoteEntry?.answerLabel)
+    return [
+      {
+        title,
+        body,
+        quote: questionText || answerLabel ? { questionText, answerLabel } : null,
+      },
+    ]
+  })
+}
+
+const CAUTION_SUBJECTS = new Set(['child', 'family', 'neutral'])
+
+function readCautionCards(value: unknown): DiagnosisCautionCard[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((raw) => {
+    const entry = asRecord(raw)
+    if (!entry) return []
+    const title = asText(entry.title)
+    const body = asText(entry.body)
+    if (!title && !body) return []
+    const subject = asText(entry.subject)
+    return [
+      {
+        title,
+        body,
+        subject: subject && CAUTION_SUBJECTS.has(subject) ? (subject as 'child') : null,
+      },
+    ]
   })
 }
 
@@ -115,27 +132,36 @@ function readSchools(value: unknown): DiagnosisSchool[] {
     .flatMap((raw) => {
       const entry = asRecord(raw)
       if (!entry) return []
-      const name = asText(entry.name) ?? asText(asRecord(entry.school)?.name)
+      const name = asText(entry.schoolName)
       if (!name) return []
-      const fitLabel = asText(entry.fitLabel) ?? asText(asRecord(entry.fitLabel)?.label)
       return [
         {
+          rank: typeof entry.rank === 'number' && Number.isFinite(entry.rank) ? entry.rank : null,
           name,
-          fitLabel,
-          matchReasons: asTextList(entry.matchReasons),
-          mismatchReasons: asTextList(entry.mismatchReasons),
-          cautionReasons: asTextList(entry.cautionReasons),
+          // fitScore は**読まない** — 保持はするが表示しない契約 (§11-7)
+          fitLabel: asText(entry.fitLabel),
+          reasonText: asText(entry.reasonText),
+          cautions: asTextList(entry.cautions),
+          questions: asTextList(entry.questions),
         },
       ]
     })
     .slice(0, MAX_SCHOOLS)
 }
 
-/** 内訳のキー名は診断側現行実装に基づく例示 (screens §2-3)。来た分だけ出す */
-const QUALITY_LABELS: Array<{ key: string; label: string; format?: (v: number) => string }> = [
-  { key: 'straightLineRate', label: '同一回答率', format: (v) => `${Math.round(v * 100)}%` },
-  { key: 'reverseContradiction', label: '逆転項目の矛盾' },
-]
+/**
+ * 生回答 80 問。**設問マスタは持たない**ので素の `qid: 値` のまま並べる
+ * (判断 #13 — 読み解きカードの引用で意味は補える)。値は数値以外が来ても
+ * 落とさず文字列化する: 全量到達性 (docs/50 §5-2) が型の綺麗さより優先する。
+ */
+function readRawAnswers(value: unknown): Array<{ questionId: string; value: string }> {
+  const entry = asRecord(value)
+  if (!entry) return []
+  return Object.entries(entry).map(([questionId, raw]) => ({
+    questionId,
+    value: raw === null || raw === undefined ? '—' : String(raw),
+  }))
+}
 
 function readQuality(value: unknown): DiagnosisQuality | null {
   const entry = asRecord(value)
@@ -147,36 +173,43 @@ function readQuality(value: unknown): DiagnosisQuality | null {
     const total = typeof entry.totalCount === 'number' ? `/${entry.totalCount}` : ''
     details.push({ label: '回答数', value: `${answered}${total}` })
   }
-  for (const { key, label, format } of QUALITY_LABELS) {
-    const raw = entry[key]
-    if (typeof raw === 'number') {
-      details.push({ label, value: format ? format(raw) : String(raw) })
-    } else if (typeof raw === 'boolean') {
-      details.push({ label, value: raw ? 'あり' : 'なし' })
-    } else if (typeof raw === 'string') {
-      details.push({ label, value: raw })
-    }
-  }
 
-  return { insincere: entry.insincere === true, details }
+  // guardPassed が来ない payload は「判定不能」= 要確認側に倒す。契約では必須
+  return { guardPassed: entry.guardPassed === true, details }
 }
 
 export function readDiagnosisCard(payload: Record<string, unknown>): DiagnosisCardData {
-  const tension = asRecord(payload.tension)
+  const reading = asRecord(payload.reading) ?? {}
+  const tension = asRecord(reading.tension)
   const tensionTitle = asText(tension?.title)
   const tensionBody = asText(tension?.body)
+  const commute = payload.maxCommuteMinutes
 
   return {
-    typeName: asText(payload.typeName),
-    title: asText(payload.title),
-    summary: asText(payload.summary),
-    tags: asTextList(payload.tags).slice(0, MAX_TAGS),
+    synthesis: asText(reading.synthesis),
     tension: tensionTitle || tensionBody ? { title: tensionTitle, body: tensionBody } : null,
-    measures: readMeasures(payload.measures),
-    schools: readSchools(payload.topSchools ?? payload.schools),
+    coverage: asText(reading.coverage),
+    highlightChoices: asTextList(reading.highlightChoices),
+    childCards: readReadingCards(reading.childCards),
+    familyCards: readReadingCards(reading.familyCards),
+    cautionCards: readCautionCards(reading.cautionCards),
+    schools: readSchools(payload.candidates),
+    rawAnswers: readRawAnswers(payload.rawAnswers),
+    importanceChoiceIds: asTextList(payload.importanceChoiceIds),
+    zipcode: asText(payload.zipcode),
+    maxCommuteMinutes:
+      typeof commute === 'number' && Number.isFinite(commute) ? commute : null,
     quality: readQuality(payload.answerQuality),
-    resultUrl: asText(payload.resultUrl),
   }
+}
+
+/**
+ * 一覧・候補リストの 1 行見出し。**`synthesis` は使わない** —— 段落なので狭い行に
+ * 入れると生文の切り出しになり、要約として読めないラベルになる。診断側が付けた
+ * `tension.title` だけを見出しとして採り、無ければ呼び出し側の既定表記へ委ねる。
+ */
+export function diagnosisHeadline(payload: Record<string, unknown>): string | null {
+  return readDiagnosisCard(payload).tension?.title ?? null
 }
 
 /** 連携が止まったとみなすまでの猶予。6h tick なので 24h 途切れれば異常 (§2.3) */

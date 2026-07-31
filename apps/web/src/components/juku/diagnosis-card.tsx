@@ -3,24 +3,39 @@
 import { useState } from 'react'
 import type { JukuDiagnosisResultView } from '@/lib/api'
 import { formatDateTime } from './constants'
-import { readDiagnosisCard, type DiagnosisMeasure, type DiagnosisSchool } from './diagnosis-logic'
+import {
+  readDiagnosisCard,
+  type DiagnosisCautionCard,
+  type DiagnosisReadingCard,
+  type DiagnosisSchool,
+} from './diagnosis-logic'
 
-// 学校フィット診断カード (screens §2-3)。
+// 学校フィット診断カード (screens §2-3) —— **schemaVersion 2** (docs/50 §5-2)。
 //
-// 診断側 I/F は合意待ちなので、**ブロック単位のオプショナル描画**で組む:
-// tension / measures / 上位校 / 品質フラグのどれが欠けても、来た項目だけで
-// カードが成立する。品質フラグはカード最上部 (読み終えた後に「実は不誠実回答
-// でした」と分かると読む時間が無駄になる)。
+// 契約は確定済みだが、ブロック単位のオプショナル描画は維持する: 読み解きカードや
+// 候補校の件数は受診によって変わるので、来た項目だけでカードが成立すること。
+//
+// **保存した全量に運営が常に到達できること**が §11-7 の受け入れ条件なので、
+// 生回答 80 問は折りたたみで全件出す (判断 #13)。fitScore 数値だけは
+// 出さない —— 応募者間の比較に使われるため (§11-7)。
+
+const CAUTION_SUBJECT_LABELS: Record<string, string> = {
+  child: 'お子さま',
+  family: 'ご家庭',
+  neutral: '全体',
+}
 
 function QualityBanner({
   quality,
 }: {
-  quality: { insincere: boolean; details: Array<{ label: string; value: string }> }
+  quality: { guardPassed: boolean; details: Array<{ label: string; value: string }> }
 }) {
-  if (!quality.insincere) return null
+  // ガード通過が正常。落ちている結果は診断側で受診が成立しない建前なので、
+  // 届いた時点で契約の破れ = 人が見る必要がある
+  if (quality.guardPassed) return null
   return (
     <div className="px-2.5 py-1.5 bg-red-50 border-b border-red-200">
-      <p className="text-xs font-bold text-red-700">⚠ 回答品質に注意</p>
+      <p className="text-xs font-bold text-red-700">⚠ 回答品質に注意（品質ガード未通過）</p>
       {quality.details.length > 0 && (
         <p className="text-[11px] text-red-700">
           {quality.details.map((d) => `${d.label} ${d.value}`).join('・')}
@@ -30,61 +45,105 @@ function QualityBanner({
   )
 }
 
-function MeasureRow({ measure }: { measure: DiagnosisMeasure }) {
+function ReadingCardBlock({ card }: { card: DiagnosisReadingCard }) {
   return (
-    <div className="flex items-center gap-2 text-[11px]">
-      <span className="w-16 shrink-0 text-gray-500">{measure.label ?? ''}</span>
-      {measure.position === null ? (
-        <span className="flex-1 text-gray-400">—</span>
-      ) : (
-        <span className="flex-1 flex items-center gap-1">
-          <span className="text-gray-400 truncate max-w-[64px]">{measure.leftLabel ?? ''}</span>
-          <span className="relative flex-1 h-1 bg-gray-200 rounded">
-            <span
-              className="absolute -top-[3px] w-1.5 h-1.5 rounded-full bg-[#06C755]"
-              style={{ left: `calc(${measure.position * 100}% - 3px)` }}
-            />
-          </span>
-          <span className="text-gray-400 truncate max-w-[64px]">{measure.rightLabel ?? ''}</span>
-        </span>
+    <li className="text-[11px]">
+      {card.title && <p className="font-medium text-gray-700">{card.title}</p>}
+      {card.body && <p className="text-gray-600 whitespace-pre-wrap">{card.body}</p>}
+      {card.quote && (
+        <p className="mt-0.5 pl-2 border-l-2 border-gray-200 text-[10px] text-gray-500">
+          {card.quote.questionText ?? ''}
+          {card.quote.answerLabel && (
+            <span className="text-gray-700">　→ {card.quote.answerLabel}</span>
+          )}
+        </p>
       )}
-      <span className="w-24 shrink-0 text-right text-gray-700">{measure.readout ?? ''}</span>
-    </div>
+    </li>
+  )
+}
+
+function CautionCardBlock({ card }: { card: DiagnosisCautionCard }) {
+  return (
+    <li className="text-[11px]">
+      <p className="font-medium text-amber-800">
+        {card.subject && (
+          <span className="mr-1 px-1 py-0.5 rounded bg-amber-100 text-[10px] font-normal text-amber-800">
+            {CAUTION_SUBJECT_LABELS[card.subject] ?? card.subject}
+          </span>
+        )}
+        {card.title ?? ''}
+      </p>
+      {card.body && <p className="text-gray-600 whitespace-pre-wrap">{card.body}</p>}
+    </li>
   )
 }
 
 function SchoolRow({ school }: { school: DiagnosisSchool }) {
   const [open, setOpen] = useState(false)
-  const reasons = [
-    ...school.matchReasons.map((text) => ({ text, className: 'text-gray-700' })),
-    ...school.mismatchReasons.map((text) => ({ text, className: 'text-gray-500' })),
-    ...school.cautionReasons.map((text) => ({ text, className: 'text-amber-700' })),
-  ]
+  const hasDetail = Boolean(school.reasonText) || school.cautions.length > 0 || school.questions.length > 0
 
   return (
     <li className="text-[11px]">
       <button
         type="button"
-        disabled={reasons.length === 0}
+        disabled={!hasDetail}
         onClick={() => setOpen((v) => !v)}
         className="w-full flex items-center justify-between gap-2 py-0.5 text-left disabled:cursor-default"
       >
-        <span className="text-gray-800 truncate">{school.name}</span>
+        <span className="text-gray-800 truncate">
+          {school.rank !== null && <span className="mr-1 text-gray-400">{school.rank}.</span>}
+          {school.name}
+        </span>
         <span className="shrink-0 text-gray-500">
           {school.fitLabel ?? ''}
-          {reasons.length > 0 && <span className="ml-1 text-gray-400">{open ? '▾' : '▸'}</span>}
+          {hasDetail && <span className="ml-1 text-gray-400">{open ? '▾' : '▸'}</span>}
         </span>
       </button>
       {open && (
-        <ul className="pl-2 pb-1 space-y-0.5">
-          {reasons.map((reason, i) => (
-            <li key={i} className={reason.className}>
-              {reason.text}
-            </li>
+        <div className="pl-2 pb-1 space-y-0.5">
+          {school.reasonText && (
+            <p className="text-gray-700 whitespace-pre-wrap">{school.reasonText}</p>
+          )}
+          {school.cautions.map((text, i) => (
+            <p key={`c${i}`} className="text-amber-700">
+              注意: {text}
+            </p>
           ))}
-        </ul>
+          {school.questions.map((text, i) => (
+            <p key={`q${i}`} className="text-gray-500">
+              確認したいこと: {text}
+            </p>
+          ))}
+        </div>
       )}
     </li>
+  )
+}
+
+/** 生回答 80 問。設問マスタが無いので素の qid: 値 で全量を出す (判断 #13) */
+function RawAnswers({ answers }: { answers: Array<{ questionId: string; value: string }> }) {
+  const [open, setOpen] = useState(false)
+  if (answers.length === 0) return null
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="text-[10px] text-gray-500 underline"
+      >
+        生回答 {answers.length} 問を{open ? '閉じる' : '開く'}
+      </button>
+      {open && (
+        <dl className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 sm:grid-cols-3">
+          {answers.map((answer) => (
+            <div key={answer.questionId} className="flex justify-between gap-1 text-[10px]">
+              <dt className="text-gray-500 truncate">{answer.questionId}</dt>
+              <dd className="shrink-0 text-gray-800">{answer.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
   )
 }
 
@@ -104,6 +163,11 @@ export function DiagnosisCard({
 }) {
   const [showPast, setShowPast] = useState(false)
   const card = readDiagnosisCard(result.payload)
+  const meta = [
+    result.respondentDisplayName,
+    result.engineVersion && `engine ${result.engineVersion}`,
+    result.datasetVersion && `dataset ${result.datasetVersion}`,
+  ].filter(Boolean)
 
   return (
     <div className="border border-gray-200 rounded overflow-hidden">
@@ -112,15 +176,17 @@ export function DiagnosisCard({
       <div className="px-2.5 py-1.5 flex items-start justify-between gap-2 border-b border-gray-100">
         <div className="min-w-0">
           <p className="text-xs font-bold text-gray-800">
-            {card.typeName ?? '診断結果'}
+            診断結果
             {result.linkKind === 'manual' && (
               <span className="ml-1.5 px-1 py-0.5 rounded bg-gray-100 text-[10px] font-normal text-gray-600">
                 手動で紐づけ
               </span>
             )}
           </p>
-          {card.title && <p className="text-[11px] text-gray-600">{card.title}</p>}
-          {card.summary && <p className="text-[11px] text-gray-500">{card.summary}</p>}
+          {card.synthesis && (
+            <p className="text-[11px] text-gray-600 whitespace-pre-wrap">{card.synthesis}</p>
+          )}
+          {meta.length > 0 && <p className="text-[10px] text-gray-400">{meta.join('・')}</p>}
         </div>
         <div className="shrink-0 text-right">
           <p className="text-[10px] text-gray-400">{formatDateTime(result.takenAt)}</p>
@@ -142,8 +208,8 @@ export function DiagnosisCard({
             <li key={past.id} className="text-[10px] text-gray-500">
               {formatDateTime(past.takenAt)}
               {(() => {
-                const name = readDiagnosisCard(past.payload).typeName
-                return name ? `　${name}` : ''
+                const synthesis = readDiagnosisCard(past.payload).synthesis
+                return synthesis ? `　${synthesis}` : ''
               })()}
             </li>
           ))}
@@ -151,14 +217,14 @@ export function DiagnosisCard({
       )}
 
       <div className="px-2.5 py-2 space-y-2">
-        {card.tags.length > 0 && (
+        {card.highlightChoices.length > 0 && (
           <div className="flex flex-wrap gap-1">
-            {card.tags.map((tag) => (
+            {card.highlightChoices.map((choice) => (
               <span
-                key={tag}
+                key={choice}
                 className="px-1.5 py-0.5 rounded-full bg-gray-100 text-[10px] text-gray-700"
               >
-                #{tag}
+                #{choice}
               </span>
             ))}
           </div>
@@ -175,14 +241,40 @@ export function DiagnosisCard({
           </div>
         )}
 
-        {card.measures.length > 0 && (
-          <div className="space-y-1">
-            <p className="text-[10px] font-bold text-gray-500">4 つのものさし</p>
-            {card.measures.map((measure, i) => (
-              <MeasureRow key={measure.label ?? i} measure={measure} />
-            ))}
+        {card.childCards.length > 0 && (
+          <div>
+            <p className="text-[10px] font-bold text-gray-500">お子さまの読み解き</p>
+            <ul className="space-y-1">
+              {card.childCards.map((entry, i) => (
+                <ReadingCardBlock key={entry.title ?? i} card={entry} />
+              ))}
+            </ul>
           </div>
         )}
+
+        {card.familyCards.length > 0 && (
+          <div>
+            <p className="text-[10px] font-bold text-gray-500">ご家庭の読み解き</p>
+            <ul className="space-y-1">
+              {card.familyCards.map((entry, i) => (
+                <ReadingCardBlock key={entry.title ?? i} card={entry} />
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {card.cautionCards.length > 0 && (
+          <div>
+            <p className="text-[10px] font-bold text-gray-500">注意点</p>
+            <ul className="space-y-1">
+              {card.cautionCards.map((entry, i) => (
+                <CautionCardBlock key={entry.title ?? i} card={entry} />
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {card.coverage && <p className="text-[10px] text-gray-500">{card.coverage}</p>}
 
         {card.schools.length > 0 && (
           <div>
@@ -201,10 +293,20 @@ export function DiagnosisCard({
           </div>
         )}
 
+        {(card.zipcode || card.maxCommuteMinutes !== null) && (
+          <p className="text-[10px] text-gray-500">
+            {card.zipcode && `郵便番号 ${card.zipcode}`}
+            {card.zipcode && card.maxCommuteMinutes !== null && '・'}
+            {card.maxCommuteMinutes !== null && `通学上限 ${card.maxCommuteMinutes} 分`}
+          </p>
+        )}
+
+        <RawAnswers answers={card.rawAnswers} />
+
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          {card.resultUrl ? (
+          {result.resultUrl ? (
             <a
-              href={card.resultUrl}
+              href={result.resultUrl}
               target="_blank"
               rel="noreferrer"
               className="text-[11px] underline text-green-800"

@@ -259,6 +259,11 @@ export default function JukuDashboardPage() {
                 tagIdsAll: [data.seminarTagIds.notAttended],
                 tagIdsNone: [data.seminarTagIds.attended],
               })}
+              paidHref={friendsTagFilterHref({
+                lineAccountId: data.applicationAccountId,
+                tagIdsAll: [data.paymentTagIds.paid],
+                tagIdsNone: [],
+              })}
             />
 
             {data.seminarLinked && <SeminarSessionTable sessions={data.sessions} />}

@@ -17,7 +17,7 @@ import {
   type StatusChangeRequest,
 } from './cells'
 import { DiagnosisCard } from './diagnosis-card'
-import { splitDiagnosisHistory } from './diagnosis-logic'
+import { diagnosisHeadline, splitDiagnosisHistory } from './diagnosis-logic'
 import {
   DETAIL_SECTIONS,
   FLAG_LABELS,
@@ -83,6 +83,8 @@ export default function ApplicantDetailPanel({
   const [loading, setLoading] = useState(true)
   const [note, setNote] = useState('')
   const [savingNote, setSavingNote] = useState(false)
+  const [paymentBusy, setPaymentBusy] = useState(false)
+  const [paymentError, setPaymentError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [candidateQuery, setCandidateQuery] = useState('')
@@ -111,8 +113,29 @@ export default function ApplicantDetailPanel({
   }, [application.id])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    let cancelled = false
+    const openAndLoad = async () => {
+      // GET /applications/:id は純読み取りになったので、開いた直後に §11-5 の
+      // オンデマンド照会を明示的に叩いてから読む (以前は GET が副作用で照会していた)。
+      // POST /diagnosis/sync は owner / admin 限定なので、失敗 (viewer/staff の 403・
+      // ネットワーク) は握り潰す — トーストも error state も出さない。取り込みの完遂
+      // 保証は 6h tick と C6a runner が持つ。照会後に読み直すので、取り込めた受診は
+      // この表示に反映される (順序は原状 = GET が同期していた頃と同じ)
+      if (canManage) {
+        try {
+          await api.juku.syncDiagnosis({ applicationId: application.id })
+        } catch {
+          // 握り潰す。表示は下の load が担う
+        }
+        if (cancelled) return
+      }
+      await load()
+    }
+    void openAndLoad()
+    return () => {
+      cancelled = true
+    }
+  }, [application.id, canManage, load])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -165,6 +188,122 @@ export default function ApplicantDetailPanel({
       setError('紐づけを解除できませんでした')
     } finally {
       setLinkingDiagnosisId(null)
+    }
+  }
+
+  /**
+   * 決済リンクの個別送信 (§12-1)。live 行が無ければサーバ側が発行まで担う。
+   * push は取消できないので、送信済み・無効化中はサーバが 409 で弾く。
+   */
+  const sendPaymentLink = async () => {
+    if (
+      !confirm(
+        application.payment
+          ? '決済リンクを LINE で送信します。よろしいですか？'
+          : '決済を発行して、決済リンクを LINE で送信します。よろしいですか？',
+      )
+    ) {
+      return
+    }
+    setPaymentBusy(true)
+    setPaymentError(null)
+    try {
+      const res = await api.juku.payments.sendLink(application.id)
+      if (!res.success) {
+        setPaymentError(res.error ?? '送信できませんでした')
+        return
+      }
+      onChanged()
+    } catch {
+      setPaymentError('送信できませんでした')
+    } finally {
+      setPaymentBusy(false)
+    }
+  }
+
+  /** 決済まわりの管理操作の共通形 (§12-3)。確認 → 実行 → 親の再取得 */
+  const runPaymentOp = async (
+    confirmMessage: string,
+    op: () => Promise<{ success: boolean; error?: string }>,
+  ) => {
+    if (!confirm(confirmMessage)) return
+    setPaymentBusy(true)
+    setPaymentError(null)
+    try {
+      const res = await op()
+      if (!res.success) {
+        setPaymentError(res.error ?? '操作に失敗しました')
+        return
+      }
+      onChanged()
+    } catch {
+      setPaymentError('操作に失敗しました')
+    } finally {
+      setPaymentBusy(false)
+    }
+  }
+
+  /**
+   * 期限延長 (§12-3)。**日付だけの入力はサーバ側で 23:59:59 JST に展開される** —
+   * ここで時刻を足すと正規化が二重になるので素のまま送る
+   */
+  const extendDueAt = async () => {
+    const input = prompt(
+      '新しい支払期限を入力してください（例: 2026-08-28 または 2026-08-28T18:00）',
+    )?.trim()
+    if (!input) return
+    await runPaymentOp(`支払期限を ${input} に延長します。既に送った URL はそのまま使えます。`, () =>
+      api.juku.payments.extend(application.id, input),
+    )
+  }
+
+  const setLinkRevoked = async (revoked: boolean) => {
+    await runPaymentOp(
+      revoked
+        ? '決済リンクを無効化します。開いている決済画面も閉じられ、本人は支払えなくなります。'
+        : '決済リンクを再有効化します。既に送った URL が再び使えるようになります。',
+      () => api.juku.payments.setLinkRevoked(application.id, revoked),
+    )
+  }
+
+  /** 漏洩対応。既送 URL が死ぬので、本人には新 URL を送り直す必要がある */
+  const regenerateLink = async () => {
+    await runPaymentOp(
+      '決済リンクを再生成します。既に送った URL は使えなくなるので、この後あらためて送信してください。',
+      () => api.juku.payments.regenerateLink(application.id),
+    )
+  }
+
+  const cancelPayment = async () => {
+    await runPaymentOp(
+      'この決済を取り消します。開いている決済画面も閉じられます。取消後に再度請求する場合は、あらためて発行してください。',
+      () => api.juku.payments.cancel(application.id),
+    )
+  }
+
+  /** 受講資格の剥奪 (§10-2)。理由必須で、専用台帳に裁定として残る */
+  const revokeEntitlement = async () => {
+    const reason = prompt(
+      '受講資格を失わせる理由を入力してください（裁定の記録として残ります）',
+    )?.trim()
+    if (!reason) return
+    setPaymentBusy(true)
+    setPaymentError(null)
+    try {
+      const res = await api.juku.applications.entitlementRevoke(application.id, {
+        reason,
+        expectedRev: application.rev,
+      })
+      if (!res.success) {
+        setPaymentError(res.error ?? '記録できませんでした')
+        if (res.code === 'conflict') onChanged()
+        return
+      }
+      onChanged()
+    } catch {
+      setPaymentError('記録できませんでした')
+    } finally {
+      setPaymentBusy(false)
     }
   }
 
@@ -461,9 +600,7 @@ export default function ApplicantDetailPanel({
               {detail.diagnosisCandidates.map((candidate) => (
                 <div key={candidate.id} className="flex items-center justify-between gap-2">
                   <span className="text-[11px] text-gray-700 truncate">
-                    {typeof candidate.payload.typeName === 'string'
-                      ? candidate.payload.typeName
-                      : '診断結果'}
+                    {diagnosisHeadline(candidate.payload) ?? '診断結果'}
                     　{formatDateTime(candidate.takenAt)}
                   </span>
                   {canManage && detail.canLinkCandidateDirectly && (
@@ -623,6 +760,96 @@ export default function ApplicantDetailPanel({
         </section>
 
         {/* 選考メモ */}
+        {/* 決済 (§12-1)。発行と個別送信はどちらも応募 id 起点で、live 行が無ければ
+            個別送信が発行まで担う。リンク無効化中は送信させない */}
+        <section className="border-t border-gray-100 pt-3">
+          <h3 className="text-xs font-bold text-gray-500 mb-1.5">決済</h3>
+          {application.payment ? (
+            <div className="text-xs text-gray-700">
+              <p>
+                {application.payment.status === 'paid' ? '入金済み' : '未入金'}
+                <span className="ml-2 text-[11px] text-gray-500">
+                  {application.payment.status === 'paid'
+                    ? formatDateTime(application.payment.paidAt)
+                    : `期限 ${formatDateTime(application.payment.dueAt)}`}
+                </span>
+              </p>
+              {application.payment.linkRevoked && (
+                <p className="text-[11px] text-red-700">
+                  決済リンクは無効化されています。送信するには再有効化が要ります
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-gray-400">まだ発行されていません</p>
+          )}
+          {application.unpaidConfirmWarning && (
+            <p className="mt-1 text-[11px] text-amber-700">
+              ⚠ 入金が確認できないまま受講確定になっています。手動で確定した場合は意図どおりか確認してください
+            </p>
+          )}
+          {application.entitlementAdjudicationPending && (
+            <p className="mt-1 text-[11px] text-amber-700">
+              受講確定の経験がありますが、現在は確定状態ではありません。受講資格を残すか失わせるかの裁定が必要です（裁定するまで診断の完全版は開いたままです）
+            </p>
+          )}
+          {canManage && (
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              <button
+                disabled={paymentBusy || locked}
+                onClick={() => void sendPaymentLink()}
+                className="px-3 py-1 text-xs rounded border border-gray-300 hover:bg-gray-50 disabled:text-gray-300"
+              >
+                {application.payment ? '決済リンクを送信' : '発行して送信'}
+              </button>
+              {/* §12-3 の管理操作。延長は期限だけ、無効化・取消は生きた決済
+                  セッションも閉じる (閉じられなければ操作全体が失敗する) */}
+              {application.payment?.status === 'pending' && (
+                <>
+                  <button
+                    disabled={paymentBusy || locked}
+                    onClick={() => void extendDueAt()}
+                    className="px-3 py-1 text-xs rounded border border-gray-300 hover:bg-gray-50 disabled:text-gray-300"
+                  >
+                    期限を延長
+                  </button>
+                  <button
+                    disabled={paymentBusy || locked}
+                    onClick={() => void setLinkRevoked(!application.payment!.linkRevoked)}
+                    className="px-3 py-1 text-xs rounded border border-gray-300 hover:bg-gray-50 disabled:text-gray-300"
+                  >
+                    {application.payment.linkRevoked ? 'リンクを再有効化' : 'リンクを無効化'}
+                  </button>
+                  <button
+                    disabled={paymentBusy || locked}
+                    onClick={() => void regenerateLink()}
+                    className="px-3 py-1 text-xs rounded border border-gray-300 hover:bg-gray-50 disabled:text-gray-300"
+                  >
+                    リンクを再生成
+                  </button>
+                  <button
+                    disabled={paymentBusy || locked}
+                    onClick={() => void cancelPayment()}
+                    className="px-3 py-1 text-xs rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:text-gray-300"
+                  >
+                    決済を取り消す
+                  </button>
+                </>
+              )}
+              {application.entitlementAdjudicationPending && (
+                <button
+                  disabled={paymentBusy || locked}
+                  onClick={() => void revokeEntitlement()}
+                  className="px-3 py-1 text-xs rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:text-gray-300"
+                >
+                  受講資格を失わせる
+                </button>
+              )}
+            </div>
+          )}
+          {paymentError && <p className="mt-1 text-[11px] text-red-700">{paymentError}</p>}
+        </section>
+
         <section className="border-t border-gray-100 pt-3">
           <h3 className="text-xs font-bold text-gray-500 mb-1.5">選考メモ</h3>
           <textarea

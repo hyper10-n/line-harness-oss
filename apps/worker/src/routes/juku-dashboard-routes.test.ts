@@ -657,12 +657,16 @@ describe('health とゼロ状態', () => {
       notAttended: null,
       cancelled: null,
     });
+    // KPI 8 の導線用に `塾<期>_入金済み` も同じ 1 文で引く (§12-4)。タグ未作成なら
+    // null のまま返り、ここでもタグは作らない
     expect(state.calls.tagNames[0]).toEqual([
       '説明会202610_申込',
       '説明会202610_参加',
       '説明会202610_不参加',
       '説明会202610_キャンセル',
+      '塾202610_入金済み',
     ]);
+    expect(res.body.data?.paymentTagIds).toEqual({ paid: null });
   });
 
   test('実効の説明会側 OA を応答に載せるべき (導線の lineAccountId)', async () => {

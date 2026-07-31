@@ -172,6 +172,17 @@ export function formatDateTime(iso: string | null): string {
   })
 }
 
+/**
+ * JST の今日を `YYYY-MM-DD` で。date input の `min` に使う。
+ *
+ * 閲覧端末のタイムゾーンではなく **JST 固定**で出す — 締切は JST で運用しており、
+ * 端末が別 TZ だと「今日」がずれて過去日を選べてしまう。
+ */
+export function todayJstDate(): string {
+  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000)
+  return jst.toISOString().slice(0, 10)
+}
+
 export function formatAnswer(value: unknown): string {
   if (value === null || value === undefined || value === '') return '—'
   if (Array.isArray(value)) return value.length === 0 ? '—' : value.join(' / ')

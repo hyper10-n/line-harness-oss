@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 import type { JukuDiagnosisResultView } from '@/lib/api'
 import {
   isDiagnosisSyncStopped,
+  diagnosisHeadline,
   readDiagnosisCard,
   splitDiagnosisHistory,
 } from './diagnosis-logic'
@@ -23,67 +24,92 @@ function result(
   }
 }
 
-describe('readDiagnosisCard', () => {
-  test('提供された項目だけを読み、欠けた項目はブロックごと落とせる形で返すべき', () => {
-    // Arrange — 診断側が必須 2 項目だけで確定した場合 (screens §2-3 の縮退)
-    const payload = { typeName: '【きつね一家】', tags: ['変化への強さ', '自分で選ぶ余地'] }
-
-    // Act
-    const card = readDiagnosisCard(payload)
-
-    // Assert
-    expect(card.typeName).toBe('【きつね一家】')
-    expect(card.tags).toEqual(['変化への強さ', '自分で選ぶ余地'])
-    expect(card.tension).toBeNull()
-    expect(card.measures).toEqual([])
-    expect(card.schools).toEqual([])
-    expect(card.quality).toBeNull()
-  })
-
-  test('タグは 3 件・上位校は 5 件までに切り詰めるべき', () => {
-    // Arrange
+describe('readDiagnosisCard — schemaVersion 2', () => {
+  test('reading の各カード・候補校・生回答を docs/50 §5-2 の形で読めるべき', () => {
+    // Arrange — 契約の全ブロックが揃った封筒
     const payload = {
-      tags: ['a', 'b', 'c', 'd'],
-      topSchools: Array.from({ length: 7 }, (_, i) => ({ name: `school-${i}` })),
-    }
-
-    // Act
-    const card = readDiagnosisCard(payload)
-
-    // Assert
-    expect(card.tags).toHaveLength(3)
-    expect(card.schools).toHaveLength(5)
-  })
-
-  test('上位校は name / school.name と fitLabel の両方の形を読めるべき', () => {
-    // Arrange
-    const payload = {
-      topSchools: [
-        { name: '成城学園初等学校', fitLabel: 'かなり合いそう', matchReasons: ['理由1'] },
-        { school: { name: '新渡戸文化小学校' }, fitLabel: { label: '合いそう' } },
+      reading: {
+        childCards: [
+          {
+            title: 'じっくり考えるお子さま',
+            body: '答えを急がず、納得してから動くタイプです。',
+            quote: { questionText: '初めての場所では?', answerLabel: 'まず様子を見る' },
+          },
+        ],
+        familyCards: [{ title: '対話を重ねるご家庭', body: '決める前に話し合う習慣があります。' }],
+        cautionCards: [
+          { title: '通学時間の負担', body: '片道 60 分は生活リズムに響きます。', subject: 'child' },
+        ],
+        highlightChoices: ['探究学習', '少人数'],
+        synthesis: 'じっくり型のお子さまと対話型のご家庭の組み合わせです。',
+        tension: { title: '自主性と手厚さ', body: 'どちらを優先するかで候補が分かれます。' },
+        coverage: '80 問すべてに回答済み',
+      },
+      candidates: [
+        {
+          rank: 1,
+          schoolName: '成城学園初等学校',
+          fitScore: 0.78,
+          fitLabel: 'かなり合いそう',
+          reasonText: '探究の時間が長く、少人数で進みます。',
+          cautions: ['通学 50 分'],
+          questions: ['宿題の量は?'],
+        },
       ],
+      rawAnswers: { q1: 3, q2: 5 },
+      importanceChoiceIds: ['imp-1'],
+      zipcode: '150-0001',
+      maxCommuteMinutes: 45,
+      answerQuality: { guardPassed: true, answeredCount: 80, totalCount: 80 },
     }
 
     // Act
     const card = readDiagnosisCard(payload)
 
     // Assert
-    expect(card.schools[0]).toMatchObject({
-      name: '成城学園初等学校',
+    expect(card.synthesis).toBe('じっくり型のお子さまと対話型のご家庭の組み合わせです。')
+    expect(card.tension).toEqual({ title: '自主性と手厚さ', body: 'どちらを優先するかで候補が分かれます。' })
+    expect(card.coverage).toBe('80 問すべてに回答済み')
+    expect(card.highlightChoices).toEqual(['探究学習', '少人数'])
+    expect(card.childCards[0]).toEqual({
+      title: 'じっくり考えるお子さま',
+      body: '答えを急がず、納得してから動くタイプです。',
+      quote: { questionText: '初めての場所では?', answerLabel: 'まず様子を見る' },
+    })
+    expect(card.familyCards[0].quote).toBeNull()
+    expect(card.cautionCards[0].subject).toBe('child')
+    expect(card.zipcode).toBe('150-0001')
+    expect(card.maxCommuteMinutes).toBe(45)
+    expect(card.importanceChoiceIds).toEqual(['imp-1'])
+  })
+
+  test('候補校は fitScore 数値を保持せず、ラベルと理由だけを返すべき', () => {
+    // Arrange — 数値を出すと応募者間の比較に使われる (§11-7)
+    const payload = {
+      candidates: [{ rank: 1, schoolName: 'A 校', fitScore: 0.91, fitLabel: 'かなり合いそう' }],
+    }
+
+    // Act
+    const card = readDiagnosisCard(payload)
+
+    // Assert
+    expect(card.schools[0]).toEqual({
+      rank: 1,
+      name: 'A 校',
       fitLabel: 'かなり合いそう',
-      matchReasons: ['理由1'],
+      reasonText: null,
+      cautions: [],
+      questions: [],
     })
-    expect(card.schools[1]).toMatchObject({ name: '新渡戸文化小学校', fitLabel: '合いそう' })
+    expect(JSON.stringify(card.schools)).not.toContain('0.91')
   })
 
-  test('値域が確定できない measures はバーを描かず読みだけ返すべき', () => {
-    // Arrange — 値域 (min/max) の定義は I/F 合意待ちなので推測しない
+  test('候補校は 5 件までに切り詰め、schoolName が無い要素は落とすべき', () => {
+    // Arrange
     const payload = {
-      measures: [
-        { label: '学び方', readout: 'しっかり探究', value: 4 },
-        { label: '伸ばし方', readout: 'やや自走寄り', value: 4, min: 1, max: 7 },
-        { label: '気質', readout: 'のびやか寄り', position: 0.25 },
-        { label: '校風', readout: 'ほぼ中間', position: 42 },
+      candidates: [
+        ...Array.from({ length: 7 }, (_, i) => ({ schoolName: `school-${i}` })),
+        { rank: 9 },
       ],
     }
 
@@ -91,53 +117,85 @@ describe('readDiagnosisCard', () => {
     const card = readDiagnosisCard(payload)
 
     // Assert
-    expect(card.measures[0].position).toBeNull()
-    expect(card.measures[1].position).toBeCloseTo(0.5)
-    expect(card.measures[2].position).toBe(0.25)
-    // 0〜1 に収まらない値は正規化の根拠が無いので使わない
-    expect(card.measures[3].position).toBeNull()
+    expect(card.schools).toHaveLength(5)
+    expect(card.schools.every((school) => school.name.startsWith('school-'))).toBe(true)
   })
 
-  test('軸名も読みも無い measures の要素は落とすべき', () => {
+  test('生回答は宣言順で全量を返すべき (80 問の折りたたみ表示の材料 — 判断 #13)', () => {
+    // Arrange — 設問マスタを持たないので qid: 値 のまま
+    const rawAnswers = Object.fromEntries(
+      Array.from({ length: 80 }, (_, i) => [`q${i + 1}`, (i % 5) + 1]),
+    )
+
     // Act
-    const card = readDiagnosisCard({ measures: [{ value: 3 }, 'not-an-object', null] })
+    const card = readDiagnosisCard({ rawAnswers })
 
     // Assert
-    expect(card.measures).toEqual([])
+    expect(card.rawAnswers).toHaveLength(80)
+    expect(card.rawAnswers[0]).toEqual({ questionId: 'q1', value: '1' })
+    expect(card.rawAnswers[79]).toEqual({ questionId: 'q80', value: '5' })
   })
 
-  test('品質フラグは内訳が来た分だけ出し、無ければ判定値のみに縮退すべき', () => {
+  test('品質は guardPassed で判定し、未通過なら要確認側に倒すべき', () => {
     // Arrange
-    const withDetails = readDiagnosisCard({
-      answerQuality: { insincere: true, answeredCount: 62, totalCount: 80, straightLineRate: 0.78 },
+    const passed = readDiagnosisCard({
+      answerQuality: { guardPassed: true, answeredCount: 80, totalCount: 80 },
     })
-    const flagOnly = readDiagnosisCard({ answerQuality: { insincere: true } })
+    const failed = readDiagnosisCard({ answerQuality: { guardPassed: false } })
+    // 契約では必須。欠落は判定不能なので通過扱いにしない
+    const missing = readDiagnosisCard({ answerQuality: {} })
 
     // Assert
-    expect(withDetails.quality).toEqual({
-      insincere: true,
-      details: [
-        { label: '回答数', value: '62/80' },
-        { label: '同一回答率', value: '78%' },
-      ],
+    expect(passed.quality).toEqual({
+      guardPassed: true,
+      details: [{ label: '回答数', value: '80/80' }],
     })
-    expect(flagOnly.quality).toEqual({ insincere: true, details: [] })
+    expect(failed.quality).toEqual({ guardPassed: false, details: [] })
+    expect(missing.quality?.guardPassed).toBe(false)
+  })
+
+  test('欠けたブロックは空で返し、カードが成立し続けるべき', () => {
+    // Act
+    const card = readDiagnosisCard({})
+
+    // Assert
+    expect(card.synthesis).toBeNull()
+    expect(card.tension).toBeNull()
+    expect(card.childCards).toEqual([])
+    expect(card.familyCards).toEqual([])
+    expect(card.cautionCards).toEqual([])
+    expect(card.schools).toEqual([])
+    expect(card.rawAnswers).toEqual([])
+    expect(card.quality).toBeNull()
   })
 
   test('壊れた payload でも例外を投げずに空のカードを返すべき', () => {
     // Act
     const card = readDiagnosisCard({
-      typeName: 42,
-      tags: 'not-an-array',
-      tension: 'not-an-object',
-      topSchools: [{ noName: true }],
+      reading: 'not-an-object',
+      candidates: [{ noName: true }],
+      rawAnswers: 'not-an-object',
+      maxCommuteMinutes: 'not-a-number',
     })
 
     // Assert
-    expect(card.typeName).toBeNull()
-    expect(card.tags).toEqual([])
+    expect(card.synthesis).toBeNull()
     expect(card.tension).toBeNull()
     expect(card.schools).toEqual([])
+    expect(card.rawAnswers).toEqual([])
+    expect(card.maxCommuteMinutes).toBeNull()
+  })
+})
+
+describe('diagnosisHeadline', () => {
+  test('見出しは tension.title を使い、synthesis の段落は流用しないべき', () => {
+    // Arrange — 段落を一覧セルに入れると生文の切り出しになる
+    const withTension = { reading: { tension: { title: '自主性と手厚さ' }, synthesis: '長い段落。' } }
+    const synthesisOnly = { reading: { synthesis: '長い段落がここに入る。' } }
+
+    // Assert
+    expect(diagnosisHeadline(withTension)).toBe('自主性と手厚さ')
+    expect(diagnosisHeadline(synthesisOnly)).toBeNull()
   })
 })
 

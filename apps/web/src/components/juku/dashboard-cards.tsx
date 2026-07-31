@@ -53,6 +53,7 @@ export default function DashboardCards({
   cohort,
   hrefOf,
   neverAttendedHref,
+  paidHref,
 }: {
   cards: JukuDashboardResponse['cards']
   cohort: string | null
@@ -60,6 +61,8 @@ export default function DashboardCards({
   hrefOf: (statuses: string[]) => string
   /** 「一度も参加しなかった申込者」のタグ導線 (タグ未作成なら null) */
   neverAttendedHref: string | null
+  /** KPI 8 から `塾<期>_入金済み` の友だち一覧への導線 (タグ未作成なら null) */
+  paidHref: string | null
 }) {
   return (
     <section className="space-y-2">
@@ -109,6 +112,16 @@ export default function DashboardCards({
           <p className="text-lg font-bold tabular-nums text-gray-900">
             {formatCount(cards.neverAttended)}
             <span className="text-xs font-normal text-gray-500"> 人</span>
+          </p>
+        </Card>
+        <Card
+          label="決済完了"
+          formula="入金済みの決済がある応募を distinct（返金保留中も入金は完了しているので含む）"
+          href={paidHref}
+        >
+          <p className="text-lg font-bold tabular-nums text-gray-900">
+            {formatCount(cards.paidCount)}
+            <span className="text-xs font-normal text-gray-500"> 件</span>
           </p>
         </Card>
         <Card label="空席" formula="クラス定員の合計 − 配席済みの当選系（期全体）">

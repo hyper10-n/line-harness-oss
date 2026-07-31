@@ -319,6 +319,19 @@ export type JukuBoardApplication = {
   /** この方の結果が未突合プールにいる件数 (screens §1-5 の `未突合` バッジ) */
   unmatchedCandidateCount: number
   notifications: Array<{ type: string; result: string; createdAt: string }>
+  /** live 行の決済サマリ (§12-1)。null = 未発行 */
+  payment: {
+    id: string
+    status: string
+    dueAt: string
+    paidAt: string | null
+    linkIssued: boolean
+    linkRevoked: boolean
+  } | null
+  /** 未入金のまま confirmed になっている (手動 confirm の override — §12-1) */
+  unpaidConfirmWarning: boolean
+  /** 資格喪失の裁定待ち。confirmed 経験あり・現在非 confirmed・未 revoke (§12-1) */
+  entitlementAdjudicationPending: boolean
 }
 
 export type JukuClassStat = {
@@ -425,8 +438,9 @@ export type JukuApplicationDetail = {
 // ─── 診断・紐づけ解消 (M4) ───
 
 /**
- * 診断結果 1 件。`payload` は診断側サマリーの生 JSON で、**キー構成は I/F 合意
- * (spec §12-2) 待ち**。画面はブロック単位のオプショナル描画で読む (screens §2-3)。
+ * 診断結果 1 件。`payload` は診断側の生 JSON で、構成は docs/50 §5-2 の
+ * **schemaVersion 2** 契約に従う (読み出しは diagnosis-logic の readDiagnosisCard)。
+ * `resultUrl` 以下は payload ではなく封筒メタで、行の列から来る。
  */
 export type JukuDiagnosisResultView = {
   id: string
@@ -439,6 +453,36 @@ export type JukuDiagnosisResultView = {
   linkKind: string | null
   superseded: boolean
   archived: boolean
+  resultUrl?: string | null
+  schemaVersion?: number | null
+  engineVersion?: string | null
+  datasetVersion?: string | null
+  respondentDisplayName?: string | null
+  childGender?: string | null
+  integrityError?: string | null
+}
+
+/** 決済 1 件 (§12-1 の発行応答)。金額は zero-decimal の JPY で円そのもの */
+export type JukuPaymentView = {
+  id: string
+  purpose: string
+  targetId: string
+  status: string
+  amount: number
+  currency: string
+  dueAt: string
+  paidAt: string | null
+  stripePaymentIntent: string | null
+}
+
+/** オンデマンド照会の結果。`skipped` は診断側未設定 (受診 0 件とは違う) */
+export type JukuDiagnosisSyncResult = {
+  skipped: boolean
+  fetched: number
+  created: number
+  autoLinked: number
+  rejected: number
+  unmatched: number
 }
 
 /** 未突合プールの 1 件。LINE userId から解決した友だちを併記する */
@@ -523,6 +567,12 @@ export type JukuNotificationSendRequest = {
   type: JukuNotificationType
   templateId: string
   variables: Record<string, string>
+  /**
+   * 入金締切の暦日 (`YYYY-MM-DD`)。決済リンクを含む当選通知でのみ必須で、
+   * サーバーが当日 23:59:59 JST に正規化して決済行の due_at にする (決済 §6-1)。
+   * 繰り上げ当選は発行時 +48h の暫定値が自動で入るため指定しない
+   */
+  paymentDueAt?: string
 }
 
 export type JukuNotificationTestResult = {
@@ -629,6 +679,100 @@ export type JukuIntegrityResponse = {
     rawError: string
     syncedAt: string
   }>
+  /**
+   * 決済の 4 サブセクション (§12-2)。seminar と同じく cohort では絞らない —
+   * target 応募が消えた孤児こそ人が見る必要がある。旧 worker が動いている
+   * ローリングデプロイ中は欠けるので optional。
+   */
+  payments?: {
+    /** ①未処理イベント。`reprocessable=false` (legacy) は再処理を**拒否**される */
+    events: Array<{
+      id: string
+      stripeEventId: string
+      type: string
+      paymentId: string | null
+      attempts: number
+      lastError: string | null
+      processedAt: string
+      legacyApplied: boolean
+      reprocessable: boolean
+    }>
+    /** ②決済の整合エラー。`rawError` を解消 API の `expectedError` にそのまま渡す */
+    integrity: Array<{
+      id: string
+      purpose: string
+      targetId: string
+      status: string
+      amount: number
+      dueAt: string
+      paidAt: string | null
+      rawError: string
+      updatedAt: string
+    }>
+    /** ③滞留。1 行が複数事由に当たり得るのでフラグの集合で返る */
+    stalls: Array<{
+      id: string
+      purpose: string
+      targetId: string
+      status: string
+      dueAt: string
+      effectsStatus: string
+      effectsAttempts: number
+      effectsError: string | null
+      applicationStatus: string | null
+      reasons: {
+        expiry: boolean
+        effectsRunning: boolean
+        effectsFailed: boolean
+        /** 裁定待ち。「effects 実行」(held → pending) は「再試行」とは別の操作 */
+        held: boolean
+        autoWithdraw: boolean
+        orphanTarget: boolean
+        friendMismatch: boolean
+      }
+    }>
+    /** ④通知の結果不明。**自動確定はしない** (LINE push は取消不能) */
+    notifications: Array<{
+      id: string
+      paymentId: string
+      purpose: string
+      targetId: string
+      kind: string
+      result: string
+      failureReason: string | null
+      updatedAt: string
+    }>
+  }
+  /** 診断の整合 (§12-2)。ローリングデプロイ中は欠けるので optional */
+  diagnosis?: {
+    results: Array<{
+      id: string
+      externalId: string
+      lineUserId: string | null
+      applicationId: string | null
+      envelopeApplicationId: string | null
+      takenAt: string | null
+      receivedAt: string
+      rawError: string
+    }>
+    /** 行を作れなかった封筒検証エラーの台帳 */
+    intakeErrors: Array<{
+      id: string
+      receivedAt: string
+      reason: string
+      envelopeSummary: string | null
+    }>
+    /** C6a の要対応。`unknown` は人が sent / failed を確定する */
+    sendIssues: Array<{
+      id: string
+      externalId: string
+      applicationId: string | null
+      state: string | null
+      attempts: number
+      claimedAt: string | null
+      kind: 'unknown' | 'exhausted'
+    }>
+  }
 }
 
 export const api = {
@@ -1978,6 +2122,33 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(body),
         }),
+      /**
+       * 受講資格の剥奪 / 回復 (§10-2)。理由必須。剥奪は confirmed 経験のある
+       * 応募のみ（entitlement の `revoked` は「一度 confirmed になった後」の意味）
+       */
+      entitlementRevoke: (id: string, body: { reason: string; expectedRev: string }) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/entitlement-revoke`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      entitlementRestore: (id: string, body: { reason: string; expectedRev: string }) =>
+        jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/entitlement-restore`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      /** 資格喪失の裁定履歴 (§12-3 の運用画面) */
+      entitlementAdjudications: (id: string) =>
+        fetchApi<
+          ApiResponse<{
+            adjudications: Array<{
+              id: string
+              action: 'revoke' | 'restore'
+              reason: string
+              actorName: string | null
+              createdAt: string
+            }>
+          }>
+        >(`/api/juku/applications/${id}/entitlement-adjudications`),
       /** 代替連絡の記録。当該種別を消化済みにする (繰り上げは 48h 起算) */
       altContact: (id: string, body: { type: JukuNotificationType; expectedRev: string }) =>
         jukuWrite<JukuApplicationState>(`/api/juku/applications/${id}/alt-contact`, {
@@ -1985,6 +2156,71 @@ export const api = {
           body: JSON.stringify(body),
         }),
     },
+    /** 決済 (§12-1)。発行と個別送信はどちらも応募 id 起点 */
+    payments: {
+      /**
+       * 決済の発行 (§6-1)。`dueAt` を省略できるのは繰り上げ (promoted) だけで、
+       * その場合は発行時刻 + 48h の暫定期限が入る
+       */
+      issue: (body: { applicationId: string; dueAt?: string }) =>
+        jukuWrite<{ payment: JukuPaymentView; created: boolean; paymentUrl: string }>(
+          '/api/juku/payments',
+          { method: 'POST', body: JSON.stringify(body) },
+        ),
+      /**
+       * 決済リンクの個別送信 (§12-1)。当落通知の push が失敗確定した宛先への
+       * 再送経路。live 行が無ければ発行までこの 1 手が担う
+       */
+      sendLink: (applicationId: string) =>
+        jukuWrite<{ paymentId: string; deadlineSynced: boolean }>(
+          `/api/juku/payments/${applicationId}/send-link`,
+          { method: 'POST' },
+        ),
+      /**
+       * 期限延長 (§12-3)。繰り上げなら応募の締切も同値へ揃う。既送 URL は
+       * そのまま生きる（リンクは対象に紐づき不変）
+       */
+      extend: (applicationId: string, dueAt: string) =>
+        jukuWrite<{ paymentId: string; dueAt: string }>(
+          `/api/juku/payments/${applicationId}/extend`,
+          { method: 'POST', body: JSON.stringify({ dueAt }) },
+        ),
+      /**
+       * 期限切れの再有効化 (§12-3)。締切超過後の救済は延長では効かない
+       * (`/pay` は有効な決済が無いと「受付終了」になる)
+       */
+      reactivate: (applicationId: string, body: { paymentId: string; dueAt: string }) =>
+        jukuWrite<{ paymentId: string; dueAt: string }>(
+          `/api/juku/payments/${applicationId}/reactivate`,
+          { method: 'POST', body: JSON.stringify(body) },
+        ),
+      /** 決済取消 (§12-3)。取消後の再発行は §6-1 の発行がそのまま担う */
+      cancel: (applicationId: string) =>
+        jukuWrite<{ paymentId: string }>(`/api/juku/payments/${applicationId}/cancel`, {
+          method: 'POST',
+        }),
+      /** リンクの無効化 / 再有効化。無効化は生きた決済セッションも閉じる */
+      setLinkRevoked: (applicationId: string, revoked: boolean) =>
+        jukuWrite<{ applicationId: string; revoked: boolean }>(
+          `/api/juku/payments/${applicationId}/link/revoke`,
+          { method: 'POST', body: JSON.stringify({ revoked }) },
+        ),
+      /**
+       * トークン再生成（漏洩対応）。**既送 URL は無効化される** — 無効化と違い、
+       * 本人には新しい URL を個別送信で届け直す必要がある
+       */
+      regenerateLink: (applicationId: string) =>
+        jukuWrite<{ paymentUrl: string }>(
+          `/api/juku/payments/${applicationId}/link/regenerate`,
+          { method: 'POST' },
+        ),
+    },
+    /** 診断結果のオンデマンド照会 (§11-5)。定期取得の窓には影響しない */
+    syncDiagnosis: (body: { lineUserId?: string; applicationId?: string }) =>
+      jukuWrite<JukuDiagnosisSyncResult>('/api/juku/diagnosis/sync', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     friendCandidates: (applicationId: string, q: string) =>
       fetchApi<ApiResponse<{ candidates: JukuFriendCandidate[] }>>(
         `/api/juku/friend-candidates?applicationId=${encodeURIComponent(applicationId)}&q=${encodeURIComponent(q)}`,
@@ -2009,6 +2245,52 @@ export const api = {
       fetchApi<ApiResponse<JukuIntegrityResponse>>(
         `/api/juku/integrity${cohort ? `?cohort=${encodeURIComponent(cohort)}` : ''}`,
       ),
+    /**
+     * 決済 / 診断の整合操作 (§12-2)。解消は一覧の `rawError` をそのまま
+     * `expectedError` に渡す生文字列 CAS — 組み直すとキー順の差で必ず 409 になる。
+     */
+    integrityOps: {
+      resolvePayment: (id: string, expectedError: string) =>
+        jukuWrite<{ resolved: boolean }>(`/api/juku/integrity/payments/${id}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ expectedError }),
+        }),
+      /** legacy 行 (作用の実行有無が不明) はサーバ側で 409 に落ちる */
+      reprocessEvent: (id: string) =>
+        jukuWrite<{ id: string }>(`/api/juku/integrity/payments/events/${id}/reprocess`, {
+          method: 'POST',
+        }),
+      /** `failed` = 再試行 / `held` = 裁定後の effects 実行。**別の操作** */
+      runEffects: (id: string, from: 'failed' | 'held') =>
+        jukuWrite<{ id: string }>(`/api/juku/integrity/payments/${id}/effects`, {
+          method: 'POST',
+          body: JSON.stringify({ from }),
+        }),
+      confirmNotification: (id: string, result: 'success' | 'failed', reason?: string) =>
+        jukuWrite<{ id: string }>(
+          `/api/juku/integrity/payments/notifications/${id}/confirm`,
+          { method: 'POST', body: JSON.stringify({ result, reason }) },
+        ),
+      resolveDiagnosis: (id: string, expectedError: string) =>
+        jukuWrite<{ resolved: boolean }>(`/api/juku/integrity/diagnosis/${id}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ expectedError }),
+        }),
+      resolveIntakeError: (id: string) =>
+        jukuWrite<{ id: string }>(
+          `/api/juku/integrity/diagnosis/intake-errors/${id}/resolve`,
+          { method: 'POST' },
+        ),
+      /** C6a: `confirm` は結果不明の手動確定 / `retry` は上限到達のリセット */
+      resultUrlSend: (
+        id: string,
+        body: { action: 'confirm'; result: 'sent' | 'failed' } | { action: 'retry' },
+      ) =>
+        jukuWrite<{ id: string }>(`/api/juku/integrity/diagnosis/${id}/result-url`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+    },
     intake: {
       retry: (formSubmissionId: string) =>
         jukuWrite<{ applicationId: string; failures: Array<{ step: string }> }>(

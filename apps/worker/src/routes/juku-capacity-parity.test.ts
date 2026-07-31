@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { overCapacityClassesFrom } from '@line-crm/db';
-import type { JukuApplicationListRow } from '@line-crm/db';
+import type { JukuApplicationListRow, PaymentBoardSummary } from '@line-crm/db';
 
 // 定員超過の判定は 2 か所から出る:
 //   - 選考ボードの充足数 (routes/juku.ts の buildClassStats。事前ゲートの 409)
@@ -50,6 +50,8 @@ function row(input: {
     integrity_error: null,
     rev: `rev-${input.id}`,
     confirmation_status: 'sent',
+    entitlement_revoked_at: null,
+    entitlement_revoked_reason: null,
     created_at: '2026-07-01T00:00:00.000+09:00',
     updated_at: '2026-07-01T00:00:00.000+09:00',
     answers: '{}',
@@ -146,5 +148,74 @@ describe('定員超過の判定 — 選考ボードと宛先ループの突合',
 
     expect(boardOverCapacity(rows)).toEqual([]);
     expect(loopOverCapacity(rows)).toEqual([]);
+  });
+});
+
+// 選考ボードの導入前データ誤警告の除外 (P2)。F13 導入前は payments 行が無いので、
+// 決済行の有無 (paymentExperienced) を条件に足さないと confirmed が全件「未入金で確定」、
+// 確定経験ありの辞退が全件「裁定待ち」になり破壊的操作ボタンが並ぶ。
+function paymentSummary(targetId: string, status: string): PaymentBoardSummary {
+  return {
+    target_id: targetId,
+    payment_id: `pay-${targetId}`,
+    status: status as PaymentBoardSummary['status'],
+    due_at: '2026-08-26T14:59:59.000+09:00',
+    paid_at: status === 'paid' ? '2026-08-20T00:00:00.000+09:00' : null,
+    link_issued: 1,
+    link_revoked: 0,
+  };
+}
+
+function paymentCtx(opts: {
+  byTarget?: PaymentBoardSummary[];
+  confirmedExperienced?: string[];
+  paymentExperienced?: string[];
+}) {
+  return {
+    byTarget: new Map((opts.byTarget ?? []).map((s) => [s.target_id, s] as const)),
+    confirmedExperienced: new Set(opts.confirmedExperienced ?? []),
+    paymentExperienced: new Set(opts.paymentExperienced ?? []),
+  };
+}
+
+describe('選考ボードの導入前データ誤警告の除外 (P2)', () => {
+  test('F13 導入前の confirmed (決済行なし) は未入金警告を出さないべき', () => {
+    const view = toBoardRow(
+      row({ id: 'a', status: 'confirmed', classCode: 'A1' }),
+      undefined,
+      paymentCtx({}),
+    ).view;
+    expect(view.unpaidConfirmWarning).toBe(false);
+  });
+
+  test('決済行があり pending の confirmed は未入金警告を出すべき', () => {
+    const view = toBoardRow(
+      row({ id: 'a', status: 'confirmed', classCode: 'A1' }),
+      undefined,
+      paymentCtx({ byTarget: [paymentSummary('a', 'pending')], paymentExperienced: ['a'] }),
+    ).view;
+    expect(view.unpaidConfirmWarning).toBe(true);
+  });
+
+  test('F13 導入前の確定経験あり・辞退済み (決済行なし) は裁定待ちにしないべき', () => {
+    const view = toBoardRow(
+      row({ id: 'a', status: 'withdrawn', classCode: null }),
+      undefined,
+      paymentCtx({ confirmedExperienced: ['a'] }),
+    ).view;
+    expect(view.entitlementAdjudicationPending).toBe(false);
+  });
+
+  test('決済行があり確定経験ありの辞退済みは裁定待ちにするべき', () => {
+    const view = toBoardRow(
+      row({ id: 'a', status: 'withdrawn', classCode: null }),
+      undefined,
+      paymentCtx({
+        confirmedExperienced: ['a'],
+        paymentExperienced: ['a'],
+        byTarget: [paymentSummary('a', 'paid')],
+      }),
+    ).view;
+    expect(view.entitlementAdjudicationPending).toBe(true);
   });
 });

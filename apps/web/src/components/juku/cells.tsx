@@ -634,3 +634,50 @@ export function StatusChangePopover({
     </>
   )
 }
+
+/**
+ * 決済セル (§12-1)。live 行の状態・期限・入金日と、運営が気づくべき 2 つの
+ * バッジを出す:
+ *   - **未入金確定**: 手動 confirm の override 契約は許すが黙って通さない
+ *   - **裁定待ち**: confirmed 経験あり・現在非 confirmed・未 revoke。entitlement は
+ *     裁定まで `confirmed` を返し続けるので、気づく導線がここにしか無い
+ */
+export function PaymentCell({ application }: { application: JukuBoardApplication }) {
+  const payment = application.payment
+  const badges = (
+    <>
+      {application.unpaidConfirmWarning && (
+        <div className="mt-0.5 text-[10px] text-amber-700">⚠ 未入金で確定</div>
+      )}
+      {application.entitlementAdjudicationPending && (
+        <div className="mt-0.5 text-[10px] text-amber-700">裁定待ち</div>
+      )}
+    </>
+  )
+
+  if (!payment) {
+    return (
+      <div className="text-xs leading-tight">
+        <span className="text-gray-300">未発行</span>
+        {badges}
+      </div>
+    )
+  }
+
+  const paid = payment.status === 'paid'
+  return (
+    <div className="text-xs leading-tight">
+      <div className="flex items-center gap-1">
+        <span className={paid ? 'text-green-700' : 'text-gray-700'}>
+          {paid ? '入金済み' : '未入金'}
+        </span>
+        {payment.linkRevoked && <span className="text-[10px] text-red-700">リンク無効</span>}
+        {!payment.linkIssued && <span className="text-[10px] text-gray-400">リンク未発行</span>}
+      </div>
+      <div className="text-[10px] text-gray-400">
+        {paid ? formatDateTime(payment.paidAt) : `期限 ${formatDateTime(payment.dueAt)}`}
+      </div>
+      {badges}
+    </div>
+  )
+}

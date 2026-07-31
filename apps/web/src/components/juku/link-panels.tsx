@@ -4,7 +4,7 @@ import { useState } from 'react'
 import type { JukuBoardApplication, JukuUnmatchedDiagnosis } from '@/lib/api'
 import { STATUS_LABELS, formatDateTime } from './constants'
 import { DiagnosisCard } from './diagnosis-card'
-import { readDiagnosisCard } from './diagnosis-logic'
+import { diagnosisHeadline } from './diagnosis-logic'
 import type { RankedApplicationCandidate, RankedFriendCandidate } from './links-logic'
 
 // 紐づけ解消 UI (screens §5) の部品。左に「解消したいもの」・右に「候補」の
@@ -226,7 +226,7 @@ export function UnmatchedDiagnosisList({
       ) : (
         <ul className="divide-y divide-gray-100">
           {results.map((result) => {
-            const card = readDiagnosisCard(result.payload)
+            const headline = diagnosisHeadline(result.payload)
             return (
               <li key={result.id}>
                 <div
@@ -238,7 +238,7 @@ export function UnmatchedDiagnosisList({
                 >
                   <button type="button" onClick={() => onSelect(result)} className="w-full text-left">
                     <p className="text-sm font-medium text-gray-900">
-                      {card.typeName ?? '診断結果'}
+                      {headline ?? '診断結果'}
                     </p>
                     <p className="text-[11px] text-gray-500">
                       実施 {formatDateTime(result.takenAt)}

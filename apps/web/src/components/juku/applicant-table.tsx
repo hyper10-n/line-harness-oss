@@ -5,6 +5,7 @@ import type { JukuBoardApplication, JukuClassStat } from '@/lib/api'
 import {
   BusTourCell,
   DiagnosisCell,
+  PaymentCell,
   FlagBadges,
   NotificationCell,
   SeatSelect,
@@ -88,6 +89,7 @@ export default function ApplicantTable({
             <th className="w-12 px-2 py-2">補欠希望</th>
             <th className="w-60 px-2 py-2">応募理由（抜粋）</th>
             <th className="w-[140px] px-2 py-2">診断</th>
+            <th className="w-[112px] px-2 py-2">決済</th>
             <th className="w-[132px] px-2 py-2">状態</th>
             <th className="w-[148px] px-2 py-2">配席</th>
             <th className="w-[68px] px-2 py-2">補欠順</th>
@@ -210,6 +212,9 @@ export default function ApplicantTable({
                 </td>
                 <td className="px-2 py-2">
                   <DiagnosisCell application={application} canManage={canAdminOverride} />
+                </td>
+                <td className="px-2 py-2">
+                  <PaymentCell application={application} />
                 </td>
                 <td className="px-2 py-2 relative" onClick={(e) => e.stopPropagation()}>
                   <button
