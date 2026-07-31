@@ -1,28 +1,15 @@
 import { Hono } from 'hono';
+import { getStripeEvents } from '@line-crm/db';
 import {
-  getStripeEvents,
-  getStripeEventByStripeId,
-  createStripeEvent,
-  jstNow,
-} from '@line-crm/db';
+  recordStripeWebhookEvent,
+  verifyStripeWebhookSignature,
+  claimAndApplyStripeEvent,
+  type ApplyStripeEventDeps,
+  type StripeEventEnvelope,
+} from '../services/payment-webhook.js';
 import type { Env } from '../index.js';
 
 const stripe = new Hono<Env>();
-
-interface StripeWebhookBody {
-  id: string;
-  type: string;
-  data: {
-    object: {
-      id: string;
-      amount?: number;
-      currency?: string;
-      metadata?: Record<string, string>;
-      customer?: string;
-      status?: string;
-    };
-  };
-}
 
 // ========== Stripeイベント一覧 ==========
 
@@ -52,127 +39,109 @@ stripe.get('/api/integrations/stripe/events', async (c) => {
 });
 
 // ========== Stripe Webhookレシーバー ==========
+//
+// 受信は「署名検証 → 記録 → 200 ack」で終える。業務処理は反映フェーズ
+// (services/payment-webhook.ts) が claim して回す。ack 後にインラインで処理して
+// いた旧構造では、処理中に落ちると Stripe の再送が「重複」として捨てられ、
+// 作用が黙って欠落した。
 
-/** Stripe署名検証 */
-async function verifyStripeSignature(secret: string, rawBody: string, sigHeader: string): Promise<boolean> {
-  // Stripe署名形式: t=timestamp,v1=signature
-  const parts = Object.fromEntries(
-    sigHeader.split(',').map((p) => {
-      const [k, ...v] = p.split('=');
-      return [k, v.join('=')];
-    }),
-  );
-  const timestamp = parts.t;
-  const expectedSig = parts.v1;
-  if (!timestamp || !expectedSig) return false;
-
-  const encoder = new TextEncoder();
-  const signedPayload = `${timestamp}.${rawBody}`;
-  const key = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(signedPayload));
-  const computedSig = Array.from(new Uint8Array(sig))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  return computedSig === expectedSig;
+/** 互換 handler の副作用。反映フェーズにだけ渡す (受信経路は DB にしか触らない) */
+/**
+ * 反映の依存。`onPaid` で paid になった決済を `sink` に積み、呼び出し側が同じ
+ * waitUntil の中で後続作用 (§8) まで続けて走らせる — 入金から受講確定・完了通知
+ * までの体感を毎分 cron 待ちにしないため。完遂保証は cron 側が持つので、ここでの
+ * 失敗はログに残すだけでよい。
+ */
+async function applyDeps(
+  env: Env['Bindings'],
+  sink: Array<Promise<unknown>>,
+): Promise<ApplyStripeEventDeps> {
+  const [{ applyScoring }, { fireEvent }, effects, { resolveStripeClient }] = await Promise.all([
+    import('@line-crm/db'),
+    import('../services/event-bus.js'),
+    import('../services/payment-effects.js'),
+    import('../services/stripe-client.js'),
+  ]);
+  // 反映を許す環境の livemode をキーから導く (RT-P2-1)。キー未設定なら未指定 = 検証しない
+  const stripe = resolveStripeClient(env);
+  return {
+    legacy: { applyScoring, fireEvent },
+    expectedLivemode: stripe ? ((stripe.livemode ? 1 : 0) as 0 | 1) : undefined,
+    onPaid: (paymentId) => {
+      sink.push(
+        effects
+          .buildPaymentEffectsDeps(env)
+          .then((deps) => effects.runPaymentEffectsFor(env.DB, paymentId, deps))
+          .catch((e) => console.error('[stripe] inline effects error:', e)),
+      );
+    },
+  };
 }
 
 stripe.post('/api/integrations/stripe/webhook', async (c) => {
   try {
-    const stripeSecret = c.env.STRIPE_WEBHOOK_SECRET;
-    let body: StripeWebhookBody;
-
-    if (stripeSecret) {
-      // 署名検証モード（本番環境）
-      const sigHeader = c.req.header('Stripe-Signature') ?? '';
-      const rawBody = await c.req.text();
-
-      const valid = await verifyStripeSignature(stripeSecret, rawBody, sigHeader);
-      if (!valid) {
-        return c.json({ success: false, error: 'Stripe signature verification failed' }, 401);
-      }
-      body = JSON.parse(rawBody) as StripeWebhookBody;
-    } else {
-      // シークレット未設定なら受け付けない。このエンドポイントは auth middleware を
-      // スキップする公開経路なので、署名検証なしで本文を信頼すると、誰でも
-      // metadata.line_friend_id を指定してタグ付与・スコアリング・cv_fire の
-      // ファンアウト (automation / outgoing webhook / 通知ルール) を起こせる。
+    const secret = c.env.STRIPE_WEBHOOK_SECRET;
+    if (!secret) {
+      // このエンドポイントは auth middleware をスキップする公開経路なので、
+      // 署名検証なしで本文を信頼すると、誰でも metadata.line_friend_id を指定して
+      // タグ付与・スコアリング・cv_fire のファンアウト (automation / outgoing
+      // webhook / 通知ルール) を起こせる。
       // ローカル開発では apps/worker/.dev.vars に STRIPE_WEBHOOK_SECRET を置く。
       console.error('[stripe] STRIPE_WEBHOOK_SECRET is not configured — webhook refused');
-      return c.json(
-        { success: false, error: 'Stripe webhook is not configured' },
-        503,
-      );
+      return c.json({ success: false, error: 'Stripe webhook is not configured' }, 503);
     }
 
-    // 冪等性チェック
-    const existing = await getStripeEventByStripeId(c.env.DB, body.id);
-    if (existing) {
-      return c.json({ success: true, data: { message: 'Already processed' } });
-    }
-
-    const obj = body.data.object;
-    const db = c.env.DB;
-
-    // メタデータからfriendIdを取得（Stripeのメタデータにline_friend_idを設定している想定）
-    const friendId = obj.metadata?.line_friend_id ?? null;
-
-    // イベントを記録
-    const event = await createStripeEvent(db, {
-      stripeEventId: body.id,
-      eventType: body.type,
-      friendId: friendId ?? undefined,
-      amount: obj.amount,
-      currency: obj.currency,
-      metadata: JSON.stringify(obj.metadata ?? {}),
+    const rawBody = await c.req.text();
+    const verified = await verifyStripeWebhookSignature({
+      secret,
+      rawBody,
+      signatureHeader: c.req.header('Stripe-Signature'),
+      // 署名の t は UTC epoch 秒。DB の JST TEXT 時刻とは別系統なので jstNow() を混ぜない
+      nowEpochSeconds: Math.floor(Date.now() / 1000),
     });
-
-    // 決済成功時の自動処理
-    if (body.type === 'payment_intent.succeeded' && friendId) {
-      const { applyScoring } = await import('@line-crm/db');
-      await applyScoring(db, friendId, 'purchase');
-
-      // 自動タグ付け（product_idベース）
-      const productId = obj.metadata?.product_id;
-      if (productId) {
-        const tag = await db
-          .prepare(`SELECT id FROM tags WHERE name = ?`)
-          .bind(`purchased_${productId}`)
-          .first<{ id: string }>();
-        if (tag) {
-          await db
-            .prepare(`INSERT OR IGNORE INTO friend_tags (friend_id, tag_id, assigned_at) VALUES (?, ?, ?)`)
-            .bind(friendId, tag.id, jstNow())
-            .run();
-        }
-      }
-
-      // イベントバスに発火（自動化ルール用）
-      const { fireEvent } = await import('../services/event-bus.js');
-      await fireEvent(db, 'cv_fire', { friendId, eventData: { type: 'purchase', amount: obj.amount, stripeEventId: body.id } });
+    if (!verified.ok) {
+      console.error(`[stripe] signature verification failed: ${verified.reason}`);
+      return c.json({ success: false, error: 'Stripe signature verification failed' }, 401);
     }
 
-    // サブスクリプションイベント処理
-    if (body.type === 'customer.subscription.deleted' && friendId) {
-      const cancelledTag = await db
-        .prepare(`SELECT id FROM tags WHERE name = 'subscription_cancelled'`)
-        .first<{ id: string }>();
-      if (cancelledTag) {
-        await db
-          .prepare(`INSERT OR IGNORE INTO friend_tags (friend_id, tag_id, assigned_at) VALUES (?, ?, ?)`)
-          .bind(friendId, cancelledTag.id, jstNow())
-          .run();
+    let envelope: StripeEventEnvelope;
+    try {
+      envelope = JSON.parse(rawBody) as StripeEventEnvelope;
+    } catch {
+      return c.json({ success: false, error: 'Malformed event payload' }, 400);
+    }
+    if (!envelope.id || !envelope.type) {
+      return c.json({ success: false, error: 'Malformed event payload' }, 400);
+    }
+
+    const { row, inserted } = await recordStripeWebhookEvent(c.env.DB, envelope, rawBody);
+
+    // 反映は 200 を返した後に 1 回だけ試行する (完遂保証は毎分 cron)。重複受信では
+    // 既に処理済みの行なので claim が空振りして何も起きない
+    if (inserted && row.process_status === 'pending') {
+      try {
+        const pendingEffects: Array<Promise<unknown>> = [];
+        c.executionCtx.waitUntil(
+          applyDeps(c.env, pendingEffects)
+            .then((deps) => claimAndApplyStripeEvent(c.env.DB, row.id, deps))
+            // 反映が paid まで進んだ分の後続作用を同じ waitUntil の中で待ち合わせる
+            .then(() => Promise.allSettled(pendingEffects))
+            .catch((e) => console.error('[stripe] inline apply error:', e)),
+        );
+      } catch {
+        // executionCtx が無い実行環境 (テスト等) では毎分 cron に委ねる
       }
     }
 
     return c.json({
       success: true,
-      data: { id: event.id, stripeEventId: event.stripe_event_id, eventType: event.event_type, processedAt: event.processed_at },
+      data: {
+        id: row.id,
+        stripeEventId: row.stripe_event_id,
+        eventType: row.event_type,
+        processedAt: row.processed_at,
+        duplicate: !inserted,
+      },
     });
   } catch (err) {
     console.error('POST /api/integrations/stripe/webhook error:', err);
