@@ -50,7 +50,15 @@ export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = {
 }
 
 /** 自動で決まる変数。手入力欄には出さない (§4.3 判断 #11) */
-export const AUTO_VARIABLE_KEYS = ['name', 'class', 'classTime', 'classSchedule']
+export const AUTO_VARIABLE_KEYS = [
+  'name',
+  'class',
+  'classTime',
+  'classSchedule',
+  // 決済リンクは宛先ごとに送信時に発行される (決済 §7)。手入力欄に出すと
+  // 運用者の値が発行済み URL を上書きしかねない
+  'payment_url',
+]
 
 /** 通知に使えるテンプレート種別。判定の正はサーバー (juku-notifier) 側にある */
 export const SUPPORTED_TEMPLATE_TYPES = ['text', 'flex']
@@ -72,6 +80,7 @@ export const VARIABLE_LABELS: Record<string, string> = {
   classTime: '曜日・時間',
   classSchedule: '開催日',
   deadline: '入金期限',
+  payment_url: '決済リンク',
 }
 
 const PLACEHOLDER = /\{\{\s*([\w.-]+)\s*\}\}/g
@@ -84,6 +93,34 @@ export function collectPlaceholders(content: string): string[] {
 /** 手入力が要る変数 = テンプレートの変数から自動変数を除いたもの */
 export function manualVariableKeys(content: string): string[] {
   return collectPlaceholders(content).filter((key) => !AUTO_VARIABLE_KEYS.includes(key))
+}
+
+/**
+ * 決済リンクのプレースホルダ。**worker 側 (juku-notifier.ts の
+ * PAYMENT_URL_PLACEHOLDER) と同一文字列でなければならない** — プレビューと
+ * テスト送信の実物が違って見えると、運用者が「本番でもこの文字列が出る」と
+ * 誤解する。実 URL は本送信で宛先ごとに発行される (決済 §7・判断 #9)。
+ */
+export const PAYMENT_URL_PLACEHOLDER =
+  'https://example.com/pay/xxxxxxxx （実際のリンクは送信時に発行されます）'
+
+/** 本文が決済リンクを差し込むか。入金締切の入力が要るかをこれで決める (決済 §7) */
+export function usesPaymentUrl(content: string): boolean {
+  return collectPlaceholders(content).includes('payment_url')
+}
+
+/**
+ * 入金締切の日付 (`YYYY-MM-DD`) から `{{deadline}}` の既定文面を作る。
+ *
+ * 締切の入力を 1 つに絞り、そこから決済行の due_at と本文の日付の**両方**を
+ * 導出するのが要点 — 別々に入力させると、本文には 8/26 と書いてあるのに決済は
+ * 8/20 で失効する、という食い違いが起こせてしまう (サーバー側は自由文の
+ * `{{deadline}}` を解釈できないので検出できない)。
+ */
+export function formatDeadlineText(date: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim())
+  if (!match) return ''
+  return `${Number(match[1])}年${Number(match[2])}月${Number(match[3])}日`
 }
 
 export function missingVariableKeys(
@@ -186,6 +223,8 @@ export interface WizardState {
   templateContent: string | null
   variables: Record<string, string>
   testPassed: boolean
+  /** 決済リンク付きの当選通知で必須 (決済 §7)。`YYYY-MM-DD` */
+  paymentDueAt?: string | null
 }
 
 export interface StepGate {
@@ -233,7 +272,13 @@ export function stepGates(state: WizardState): Record<WizardStep, StepGate> {
           )
         : missing.length > 0
           ? closed('差し込み変数を入力すると進めます')
-          : open
+          : // 決済リンク付きの当選通知は入金締切が必須。サーバーも 400 で弾くが、
+            // テスト送信を押してから知るのでは遅い
+            state.summary?.type === 'accepted' &&
+              usesPaymentUrl(state.templateContent!) &&
+              !state.paymentDueAt
+            ? closed('入金締切を入力すると進めます')
+            : open
 
   const step5 = !step4.reachable
     ? step4

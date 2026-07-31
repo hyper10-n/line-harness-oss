@@ -10,6 +10,7 @@ import {
   TargetList,
   TemplatePicker,
   VariableInputs,
+  PaymentDueAtInput,
 } from '@/components/juku/notification-steps'
 import {
   ActiveRunPanel,
@@ -20,11 +21,14 @@ import {
 import {
   NOTIFICATION_TYPE_LABELS,
   NOTIFICATION_TYPE_ORDER,
+  PAYMENT_URL_PLACEHOLDER,
   findTypeSummary,
+  formatDeadlineText,
   isTestPassed,
   manualVariableKeys,
   renderPreview,
   stepGates,
+  usesPaymentUrl,
   type WizardStep,
 } from '@/components/juku/notification-logic'
 import { api } from '@/lib/api'
@@ -51,6 +55,8 @@ export default function JukuNotificationsPage() {
   const [selectedType, setSelectedType] = useState<JukuNotificationType | null>(null)
   const [templateId, setTemplateId] = useState<string | null>(null)
   const [variables, setVariables] = useState<Record<string, string>>({})
+  /** 入金締切 (`YYYY-MM-DD`)。決済リンク付きの当選通知でだけ使う (決済 §7) */
+  const [paymentDueAt, setPaymentDueAt] = useState('')
 
   const [testResult, setTestResult] = useState<(JukuNotificationTestResult & { at: string }) | null>(null)
   const [testing, setTesting] = useState(false)
@@ -120,12 +126,16 @@ export default function JukuNotificationsPage() {
     () => (template ? manualVariableKeys(template.messageContent) : []),
     [template],
   )
+  // 決済リンク付きの当選通知だけが入金締切を要求する (決済 §7)
+  const needsPaymentDueAt =
+    selectedType === 'accepted' && Boolean(template && usesPaymentUrl(template.messageContent))
 
   const gates = stepGates({
     summary: typeSummary,
     templateContent: template?.messageContent ?? null,
     variables,
     testPassed: Boolean(testResult?.testPassed),
+    paymentDueAt: needsPaymentDueAt ? paymentDueAt : null,
   })
 
   /** テスト済みの前提が変わったらゲートを閉じ直す (サーバーの 3 hash と同じ判断) */
@@ -142,6 +152,9 @@ export default function JukuNotificationsPage() {
         class: previewTarget?.classCode ?? '',
         classTime: previewClass?.weekdayTime ?? '',
         classSchedule: previewClass?.schedule ?? '',
+        // 実 URL は送信時に宛先ごとに発行される。テスト送信で実際に届く文字列と
+        // 同じものを見せる (worker の PAYMENT_URL_PLACEHOLDER と同一)
+        payment_url: PAYMENT_URL_PLACEHOLDER,
         ...variables,
       })
     : null
@@ -157,6 +170,7 @@ export default function JukuNotificationsPage() {
         type: selectedType,
         templateId,
         variables,
+        ...(needsPaymentDueAt ? { paymentDueAt } : {}),
       })
       if (!res.success) setError(res.error)
       else {
@@ -193,6 +207,7 @@ export default function JukuNotificationsPage() {
         type: selectedType,
         templateId,
         variables,
+        ...(needsPaymentDueAt ? { paymentDueAt } : {}),
       })
       if (!res.success) {
         setError(res.error)
@@ -409,6 +424,22 @@ export default function JukuNotificationsPage() {
                     invalidateTest()
                   }}
                 />
+                {needsPaymentDueAt && (
+                  <PaymentDueAtInput
+                    value={paymentDueAt}
+                    onChange={(date) => {
+                      setPaymentDueAt(date)
+                      // 決済行の期限と本文の日付を同じ入力から導出する。文面は
+                      // このあと運用者が手直しできるが、既定が一致していれば
+                      // 「本文は 8/26・決済は 8/20」という食い違いは起きない
+                      const text = formatDeadlineText(date)
+                      if (text && manualKeys.includes('deadline')) {
+                        setVariables((prev) => ({ ...prev, deadline: text }))
+                      }
+                      invalidateTest()
+                    }}
+                  />
+                )}
                 <VariableInputs
                   manualKeys={manualKeys}
                   values={variables}

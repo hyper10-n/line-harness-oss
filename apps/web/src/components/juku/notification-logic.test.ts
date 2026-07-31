@@ -5,12 +5,15 @@ import {
   breakdownTotal,
   countsBalance,
   collectPlaceholders,
+  PAYMENT_URL_PLACEHOLDER,
+  formatDeadlineText,
   isTestPassed,
   isTypeSelectable,
   manualVariableKeys,
   missingVariableKeys,
   renderPreview,
   stepGates,
+  usesPaymentUrl,
 } from './notification-logic'
 
 function summary(
@@ -260,5 +263,75 @@ describe('テスト送信の成功判定 (screens §4-1)', () => {
 
   test('1 件以上送達・失敗 0 のときだけ成功にすべき', () => {
     expect(isTestPassed({ sent: 2, failed: 0 })).toBe(true)
+  })
+})
+
+
+describe('決済リンクの入力 (決済 §7)', () => {
+  test('payment_url は手入力欄に出さないべき', () => {
+    // 手入力できると、運用者の値が送信時に発行される実 URL を上書きしかねない
+    expect(manualVariableKeys('{{name}} 様 {{payment_url}}')).toEqual([])
+    expect(manualVariableKeys('{{name}} 様 {{payment_url}} 期限 {{deadline}}')).toEqual([
+      'deadline',
+    ])
+  })
+
+  test('プレースホルダは worker の PAYMENT_URL_PLACEHOLDER と同一であるべき', () => {
+    // ずれるとプレビューとテスト送信の実物が食い違い、運用者が「本番でもこの
+    // 文字列が出る」と誤解する。worker 側は juku-notifier.ts が正
+    expect(PAYMENT_URL_PLACEHOLDER).toBe(
+      'https://example.com/pay/xxxxxxxx （実際のリンクは送信時に発行されます）',
+    )
+  })
+
+  test('本文が決済リンクを使うかを判定できるべき', () => {
+    expect(usesPaymentUrl('{{name}} 様 {{payment_url}}')).toBe(true)
+    expect(usesPaymentUrl('{{name}} 様 {{ payment_url }}')).toBe(true)
+    expect(usesPaymentUrl('{{name}} 様')).toBe(false)
+  })
+
+  test('入金締切から本文の既定文面を導出できるべき', () => {
+    expect(formatDeadlineText('2026-08-26')).toBe('2026年8月26日')
+    expect(formatDeadlineText('2026-08-06')).toBe('2026年8月6日')
+    expect(formatDeadlineText('')).toBe('')
+    expect(formatDeadlineText('八月二十六日')).toBe('')
+  })
+
+  test('決済リンク付きの当選通知は入金締切が無いと ④ に進めないべき', () => {
+    const withPaymentLink = {
+      summary: summary(),
+      templateContent: '{{name}} 様 お支払いはこちら {{payment_url}}',
+      variables: {},
+      testPassed: true,
+    }
+
+    const withoutDueAt = stepGates({ ...withPaymentLink, paymentDueAt: null })
+    expect(withoutDueAt[4].reachable).toBe(false)
+    expect(withoutDueAt[4].reason).toContain('入金締切')
+
+    const withDueAt = stepGates({ ...withPaymentLink, paymentDueAt: '2026-08-26' })
+    expect(withDueAt[4].reachable).toBe(true)
+  })
+
+  test('決済リンクを使わない文面では入金締切を求めないべき', () => {
+    const gates = stepGates({
+      summary: summary(),
+      templateContent: '{{name}} 様 当選しました',
+      variables: {},
+      testPassed: true,
+      paymentDueAt: null,
+    })
+    expect(gates[4].reachable).toBe(true)
+  })
+
+  test('繰り上げ当選は入金締切を求めないべき (発行時 +48h の暫定値が入る)', () => {
+    const gates = stepGates({
+      summary: summary({ type: 'promoted' }),
+      templateContent: '{{name}} 様 お支払いはこちら {{payment_url}}',
+      variables: {},
+      testPassed: true,
+      paymentDueAt: null,
+    })
+    expect(gates[4].reachable).toBe(true)
   })
 })

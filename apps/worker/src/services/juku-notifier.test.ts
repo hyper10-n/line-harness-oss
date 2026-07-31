@@ -92,6 +92,8 @@ vi.mock('./step-delivery.js', () => ({
 }));
 
 import {
+  PAYMENT_SEND_TARGET_LIMIT,
+  PAYMENT_URL_PLACEHOLDER,
   breakdownCounts,
   buildAutoVariables,
   classifyNotificationTargets,
@@ -106,8 +108,11 @@ import {
   missingVariableValues,
   promotionDeadlineFrom,
   renderTemplate,
+  restrictedVariablesIn,
   targetSnapshotOf,
+  usesPaymentUrl,
   type JukuNotifierApplication,
+  type PaymentLinkHooks,
 } from './juku-notifier.js';
 
 /** 展開に成功した本文だけを取り出す (失敗は別のテストで検証する) */
@@ -381,7 +386,23 @@ describe('変数の展開 (判断 #11)', () => {
       class: 'A1',
       classTime: '月曜12:00〜13:15',
       classSchedule: '10/5・10/12',
+      // 決済を発行しない経路。実 URL は第 3 引数で注入する (§7)
+      payment_url: PAYMENT_URL_PLACEHOLDER,
     });
+  });
+
+  test('決済 URL を渡したときだけ payment_url が実 URL になるべき', () => {
+    const variables = buildAutoVariables(
+      makeApplication({ id: 'a' }),
+      [],
+      'https://worker.example/pay/tok-a',
+    );
+    expect(variables.payment_url).toBe('https://worker.example/pay/tok-a');
+  });
+
+  test('プレースホルダは空文字にしない (未展開の検査をすり抜けさせない)', () => {
+    expect(PAYMENT_URL_PLACEHOLDER.trim()).not.toBe('');
+    expect(missingVariableValues('{{payment_url}}', {})).toEqual([]);
   });
 
   test('テンプレートが要求する変数名を列挙できるべき', () => {
@@ -516,5 +537,273 @@ describe('宛先ループ (§4.3)', () => {
     expect(promotionDeadlineFrom(new Date('2026-08-21T06:00:00.000Z'))).toBe(
       '2026-08-23T15:00:00.000+09:00',
     );
+  });
+});
+
+describe('決済リンクの許可規則 (§7・判断 #7)', () => {
+  test('落選・補欠の文面で payment_url を使ったら検証エラーにすべき', () => {
+    expect(restrictedVariablesIn('rejected', '{{name}} 様 {{payment_url}}')).toEqual([
+      'payment_url',
+    ]);
+    expect(restrictedVariablesIn('waitlisted', '{{payment_url}}')).toEqual(['payment_url']);
+  });
+
+  test('当選・繰り上げ当選の文面では payment_url を許可すべき', () => {
+    expect(restrictedVariablesIn('accepted', '{{payment_url}}')).toEqual([]);
+    expect(restrictedVariablesIn('promoted', '{{payment_url}}')).toEqual([]);
+  });
+
+  test('payment_url を使わない文面はどの種別でも通すべき', () => {
+    expect(restrictedVariablesIn('rejected', '{{name}} 様')).toEqual([]);
+    expect(usesPaymentUrl('{{name}} 様')).toBe(false);
+    expect(usesPaymentUrl('{{name}} 様 {{ payment_url }}')).toBe(true);
+  });
+});
+
+describe('決済リンク送付の 5 手 (§7)', () => {
+  interface HookCalls {
+    issued: string[];
+    rendered: Array<{ applicationId: string; paymentUrl: string }>;
+    sendableChecks: string[];
+    dueAtSyncs: Array<{ paymentId: string; deadline: string }>;
+    canceled: Array<{ paymentId: string; applicationId: string }>;
+  }
+
+  let calls: HookCalls;
+  /** 発行を拒否する応募 (無効化中のリンク・支払対象外を再現する) */
+  let issueRejections: Map<string, string>;
+  /** 既存 live 行の再利用 = この送信で新規発行していない応募 */
+  let reusedPayments: Set<string>;
+  /** ④の再確認で live でなくなっている決済行 */
+  let notLivePayments: Set<string>;
+  /** 実 URL を差し込めない応募 (②の失敗) */
+  let unrenderable: Set<string>;
+
+  const hooks = (): PaymentLinkHooks => ({
+    async issue(application) {
+      const reason = issueRejections.get(application.id);
+      if (reason) return { ok: false, reason };
+      calls.issued.push(application.id);
+      return {
+        ok: true,
+        paymentId: `pay-${application.id}`,
+        paymentUrl: `https://worker.example/pay/tok-${application.id}`,
+        created: !reusedPayments.has(application.id),
+      };
+    },
+    render(application, paymentUrl) {
+      if (unrenderable.has(application.id)) return null;
+      calls.rendered.push({ applicationId: application.id, paymentUrl });
+      return {
+        messageType: 'text',
+        content: `${application.applicantName} 様 ${paymentUrl}`,
+        missing: [],
+      };
+    },
+    async isSendable(paymentId) {
+      calls.sendableChecks.push(paymentId);
+      return !notLivePayments.has(paymentId);
+    },
+    async syncDueAt(paymentId, deadline) {
+      calls.dueAtSyncs.push({ paymentId, deadline });
+    },
+    async cancel(paymentId, applicationId) {
+      calls.canceled.push({ paymentId, applicationId });
+    },
+  });
+
+  const runWithPayment = (
+    applications: JukuNotifierApplication[],
+    type: 'accepted' | 'promoted' = 'accepted',
+  ) =>
+    executeNotificationSend(
+      { DB: {} as D1Database, LINE_CHANNEL_ACCESS_TOKEN: 'token' },
+      {
+        runId: 'run-1',
+        cohort: '202610',
+        type,
+        templateId: 'tpl-1',
+        lineAccountId: 'acc-1',
+        accessToken: 'token',
+        actorStaffId: 'staff-1',
+        actorName: '高木',
+        targets: applications.map((application) => ({
+          application,
+          rendered: {
+            messageType: 'text' as const,
+            content: `${application.applicantName} 様 ${PAYMENT_URL_PLACEHOLDER}`,
+            missing: [],
+          },
+        })),
+        payment: hooks(),
+      },
+    );
+
+  beforeEach(() => {
+    calls = { issued: [], rendered: [], sendableChecks: [], dueAtSyncs: [], canceled: [] };
+    issueRejections = new Map();
+    reusedPayments = new Set();
+    notLivePayments = new Set();
+    unrenderable = new Set();
+  });
+
+  test('claim には実 URL 入りの本文を保存し、その本文を push すべき', async () => {
+    const { outcomes } = await runWithPayment([makeApplication({ id: 'a' })]);
+
+    expect(calls.issued).toEqual(['a']);
+    expect(claims[0].renderedContent).toBe('応募者 a 様 https://worker.example/pay/tok-a');
+    expect(pushed[0].message).toMatchObject({
+      text: '応募者 a 様 https://worker.example/pay/tok-a',
+    });
+    expect(claims[0].renderedContent).not.toContain(PAYMENT_URL_PLACEHOLDER);
+    expect(outcomes[0].result).toBe('success');
+  });
+
+  test('発行できない宛先は push せず、通知行を failed で確定すべき', async () => {
+    // 行を作らずに outcome だけ返すと expected_targets が埋まらず run が
+    // running のまま残り、次の送信が 409 で塞がれる
+    issueRejections.set('a', '決済リンクが無効化されているため送信できませんでした');
+    const { outcomes } = await runWithPayment([
+      makeApplication({ id: 'a' }),
+      makeApplication({ id: 'b' }),
+    ]);
+
+    expect(pushed.map((p) => p.to)).toEqual(['U-b']);
+    expect(claims.map((c) => c.applicationId)).toEqual(['a', 'b']);
+    expect(resolves[0]).toMatchObject({ id: 'notif-a', result: 'failed' });
+    expect(outcomes[0]).toMatchObject({
+      result: 'failed',
+      notificationId: 'notif-a',
+      error: '決済リンクが無効化されているため送信できませんでした',
+    });
+    // 発行していないので取消の対象も無い
+    expect(calls.canceled).toEqual([]);
+  });
+
+  test('実 URL を差し込めなかった宛先は新規発行行を取り消すべき', async () => {
+    unrenderable = new Set(['a']);
+    const { outcomes } = await runWithPayment([makeApplication({ id: 'a' })]);
+
+    expect(pushed.length).toBe(0);
+    expect(outcomes[0].result).toBe('failed');
+    expect(calls.canceled).toEqual([{ paymentId: 'pay-a', applicationId: 'a' }]);
+  });
+
+  test('claim 不成立の宛先は新規発行行だけを取り消すべき', async () => {
+    unclaimable = new Set(['a', 'b']);
+    reusedPayments = new Set(['b']);
+    const { outcomes } = await runWithPayment([
+      makeApplication({ id: 'a' }),
+      makeApplication({ id: 'b' }),
+    ]);
+
+    expect(outcomes.map((o) => o.result)).toEqual(['skipped', 'skipped']);
+    // 既存 live 行の再利用 (b) は別経路が既にリンクを配っている可能性があるため触らない
+    expect(calls.canceled).toEqual([{ paymentId: 'pay-a', applicationId: 'a' }]);
+  });
+
+  test('push 直前の再確認に落ちた宛先は取消してから通知行を failed にすべき', async () => {
+    notSendable = new Set(['notif-a']);
+    await runWithPayment([makeApplication({ id: 'a' })]);
+
+    expect(pushed.length).toBe(0);
+    // 自分の通知行を failed にした後で取消する — 逆順だと自分の sending 行が CAS を塞ぐ
+    expect(resolves[0]).toMatchObject({ id: 'notif-a', result: 'failed' });
+    expect(calls.canceled).toEqual([{ paymentId: 'pay-a', applicationId: 'a' }]);
+  });
+
+  test('決済行が live でなくなり、この送信で新規発行した行なら取消補償すべき (P2-C6)', async () => {
+    // リンクが revoke された等で送れない。新規発行した行を放置すると pending live の
+    // まま誰にも URL が届かず、部分 UNIQUE で due_at まで再発行も塞ぐので取消す
+    notLivePayments = new Set(['pay-a']);
+    const { outcomes } = await runWithPayment([makeApplication({ id: 'a' })]);
+
+    expect(calls.sendableChecks).toEqual(['pay-a']);
+    expect(pushed.length).toBe(0);
+    expect(outcomes[0]).toMatchObject({ result: 'failed', notificationId: 'notif-a' });
+    expect(calls.canceled).toEqual([{ paymentId: 'pay-a', applicationId: 'a' }]);
+  });
+
+  test('決済行が live でなくなっても、既存 live 行の再利用なら取消さないべき (P2-C6)', async () => {
+    // 再利用行は別経路が既にリンクを配っている可能性があるので触らない
+    reusedPayments = new Set(['a']);
+    notLivePayments = new Set(['pay-a']);
+    const { outcomes } = await runWithPayment([makeApplication({ id: 'a' })]);
+
+    expect(pushed.length).toBe(0);
+    expect(outcomes[0]).toMatchObject({ result: 'failed', notificationId: 'notif-a' });
+    expect(calls.canceled).toEqual([]);
+  });
+
+  test('push 失敗の宛先は通知行を failed にしてから取り消すべき', async () => {
+    pushFailures = new Set(['U-a']);
+    await runWithPayment([makeApplication({ id: 'a' })]);
+
+    expect(resolves[0]).toMatchObject({ id: 'notif-a', result: 'failed' });
+    expect(calls.canceled).toEqual([{ paymentId: 'pay-a', applicationId: 'a' }]);
+  });
+
+  test('push 成功の宛先は取り消さないべき', async () => {
+    await runWithPayment([makeApplication({ id: 'a' })]);
+    expect(calls.canceled).toEqual([]);
+  });
+
+  test('繰り上げの due_at は通知行に刻んだ 48h 期限と同一の文字列にすべき', async () => {
+    await runWithPayment([makeApplication({ id: 'a', status: 'promoted' })], 'promoted');
+
+    expect(resolves[0].promotionDeadline).not.toBeNull();
+    expect(calls.dueAtSyncs).toEqual([
+      { paymentId: 'pay-a', deadline: resolves[0].promotionDeadline! },
+    ]);
+  });
+
+  test('当選は due_at を同期しない (暦日の締切が正)', async () => {
+    await runWithPayment([makeApplication({ id: 'a' })], 'accepted');
+    expect(calls.dueAtSyncs).toEqual([]);
+  });
+
+  test('確定できなかった繰り上げは due_at を同期しないべき', async () => {
+    // 通知行に期限が刻まれていないのに決済だけ寄せると、両者がずれる
+    resolveConflicts = new Set(['notif-a']);
+    await runWithPayment([makeApplication({ id: 'a', status: 'promoted' })], 'promoted');
+    expect(calls.dueAtSyncs).toEqual([]);
+  });
+
+  test('1 invocation の宛先上限に達したら打ち切るべき (判断 #24)', async () => {
+    const applications = Array.from({ length: PAYMENT_SEND_TARGET_LIMIT + 5 }, (_, i) =>
+      makeApplication({ id: `a${String(i).padStart(3, '0')}` }),
+    );
+    const { outcomes, abortedByLimit } = await runWithPayment(applications);
+
+    expect(abortedByLimit).toBe(true);
+    expect(outcomes.length).toBe(PAYMENT_SEND_TARGET_LIMIT);
+    // 未着手の宛先に決済行は作られない (発行は宛先単位のため)
+    expect(calls.issued.length).toBe(PAYMENT_SEND_TARGET_LIMIT);
+  });
+
+  test('決済を伴わない送信には宛先上限を掛けないべき', async () => {
+    const applications = Array.from({ length: PAYMENT_SEND_TARGET_LIMIT + 5 }, (_, i) =>
+      makeApplication({ id: `b${String(i).padStart(3, '0')}`, status: 'rejected', classCode: null }),
+    );
+    const { outcomes, abortedByLimit } = await executeNotificationSend(
+      { DB: {} as D1Database, LINE_CHANNEL_ACCESS_TOKEN: 'token' },
+      {
+        runId: 'run-2',
+        cohort: '202610',
+        type: 'rejected',
+        templateId: 'tpl-1',
+        lineAccountId: 'acc-1',
+        accessToken: 'token',
+        actorStaffId: null,
+        actorName: null,
+        targets: applications.map((application) => ({
+          application,
+          rendered: { messageType: 'text' as const, content: '不合格', missing: [] },
+        })),
+      },
+    );
+
+    expect(abortedByLimit).toBe(false);
+    expect(outcomes.length).toBe(PAYMENT_SEND_TARGET_LIMIT + 5);
   });
 });

@@ -146,6 +146,16 @@ const state = {
   /** 宛先ループが push ごとに引き直す定員超過クラス */
   overCapacityClasses: [] as string[],
   template: TEMPLATE as typeof TEMPLATE,
+  // ── 決済リンクの送付 (§7) ──
+  paymentPurpose: { code: 'juku_tuition', default_amount: 98000, currency: 'jpy' } as Record<
+    string,
+    unknown
+  > | null,
+  paymentLinks: new Map<string, Record<string, unknown>>(),
+  payments: new Map<string, Record<string, unknown>>(),
+  issuedPayments: [] as Array<{ targetId: string; dueAt: string }>,
+  canceledPayments: [] as Array<Record<string, unknown>>,
+  dueAtUpdates: [] as Array<{ paymentId: string; dueAt: string }>,
 };
 
 vi.mock('../services/juku-intake.js', () => ({
@@ -253,6 +263,45 @@ vi.mock('@line-crm/db', async (importOriginal) => {
       state.altContactCalls.push(input);
       return state.altContactResult;
     }),
+    // ── 決済リンクの送付 (§7 の 5 手) ──
+    getPaymentPurpose: vi.fn(async () => state.paymentPurpose),
+    issuePayment: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
+      const targetId = input.targetId as string;
+      const existing = state.payments.get(`pay-${targetId}`);
+      if (existing) return { payment: existing, created: false };
+      const payment = {
+        id: `pay-${targetId}`,
+        purpose: input.purpose,
+        target_id: targetId,
+        status: 'pending',
+        due_at: input.dueAt,
+        amount: input.amount,
+        stripe_session_id: null,
+      };
+      state.payments.set(payment.id, payment);
+      state.issuedPayments.push({ targetId, dueAt: input.dueAt as string });
+      return { payment, created: true };
+    }),
+    ensurePaymentLink: vi.fn(async (_db: unknown, purpose: string, targetId: string) => {
+      const existing = state.paymentLinks.get(targetId);
+      if (existing) return existing;
+      const link = { token: `tok-${targetId}`, purpose, target_id: targetId, revoked: 0 };
+      state.paymentLinks.set(targetId, link);
+      return link;
+    }),
+    getPaymentLinkByTarget: vi.fn(
+      async (_db: unknown, _purpose: string, targetId: string) =>
+        state.paymentLinks.get(targetId) ?? null,
+    ),
+    getPaymentById: vi.fn(async (_db: unknown, id: string) => state.payments.get(id) ?? null),
+    cancelPaymentIfUndelivered: vi.fn(async (_db: unknown, input: Record<string, unknown>) => {
+      state.canceledPayments.push(input);
+      return true;
+    }),
+    updatePaymentDueAt: vi.fn(async (_db: unknown, paymentId: string, dueAt: string) => {
+      state.dueAtUpdates.push({ paymentId, dueAt });
+      return true;
+    }),
   };
 });
 
@@ -339,6 +388,12 @@ beforeEach(() => {
   state.finalized = [];
   state.overCapacityClasses = [];
   state.template = TEMPLATE;
+  state.paymentPurpose = { code: 'juku_tuition', default_amount: 98000, currency: 'jpy' };
+  state.paymentLinks = new Map();
+  state.payments = new Map();
+  state.issuedPayments = [];
+  state.canceledPayments = [];
+  state.dueAtUpdates = [];
 });
 
 describe('★ エンドポイントの権限', () => {
@@ -871,5 +926,191 @@ describe('POST /api/juku/notifications/runs/:id/close', () => {
     state.activeRuns = [{ id: 'run-1', status: 'running' }];
     const res = await send('/api/juku/notifications/runs/run-1/close', {});
     expect(res.status).toBe(200);
+  });
+});
+
+describe('POST /api/juku/notifications/send — 決済リンクの送付 (§7)', () => {
+  const PAYMENT_TEMPLATE = {
+    ...TEMPLATE,
+    message_content: '{{name}} 様 お支払いはこちら {{payment_url}}',
+  };
+
+  const PAYMENT_BODY = {
+    cohort: '202610',
+    round: 1,
+    type: 'accepted',
+    templateId: 'tpl-1',
+    variables: {},
+    paymentDueAt: '2026-08-26',
+  };
+
+  /** 3 hash ゲートを開けてから本送信する (テスト → 送信の連続を再現する) */
+  async function testThenSend(body: Record<string, unknown>) {
+    await send('/api/juku/notifications/test', body);
+    return send('/api/juku/notifications/send', body);
+  }
+
+  test('落選の文面で payment_url を使ったら 400 で落とすべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1', status: 'rejected' })];
+
+    const res = await send('/api/juku/notifications/send', {
+      ...PAYMENT_BODY,
+      type: 'rejected',
+    });
+    const body = await res.json<{ code: string; data: { restricted: string[] } }>();
+
+    expect(res.status).toBe(400);
+    expect(body.code).toBe('restricted_variable');
+    expect(body.data.restricted).toEqual(['payment_url']);
+  });
+
+  test('決済リンクを含む当選通知は入金期限が無ければ 400 になるべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+
+    const res = await send('/api/juku/notifications/send', {
+      ...PAYMENT_BODY,
+      paymentDueAt: undefined,
+    });
+    const body = await res.json<{ code: string }>();
+
+    expect(res.status).toBe(400);
+    expect(body.code).toBe('payment_due_at_required');
+    expect(state.issuedPayments).toEqual([]);
+  });
+
+  test('入金期限の形式が不正なら 400 になるべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+
+    const res = await send('/api/juku/notifications/send', {
+      ...PAYMENT_BODY,
+      paymentDueAt: '八月二十六日',
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json<{ code: string }>()).code).toBe('payment_due_at_invalid');
+  });
+
+  test('入金期限が過去日ならルート冒頭で 400・宛先ごとの failure にしないべき (P2)', async () => {
+    // 年の打ち間違えで期の全当選者に「発行した瞬間に失効するリンク」を配る事故を、
+    // 送信を始める前に止める (宛先ループに入って全件 failed にしない)
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+
+    const res = await send('/api/juku/notifications/send', {
+      ...PAYMENT_BODY,
+      paymentDueAt: '2020-01-01',
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json<{ code: string }>()).code).toBe('payment_due_at_past');
+    expect(state.issuedPayments).toEqual([]);
+  });
+
+  test('決済リンクを使わない文面なら入金期限は要らないべき', async () => {
+    state.rows = [row({ id: 'app-1' })];
+    const res = await testThenSend(SEND_BODY);
+
+    expect(res.status).toBe(200);
+    expect(state.issuedPayments).toEqual([]);
+  });
+
+  test('宛先ごとに発行し、実 URL 入りの本文を保存して送るべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+
+    const res = await testThenSend(PAYMENT_BODY);
+    const body = await res.json<{ data: { counts: Record<string, number> } }>();
+
+    expect(res.status).toBe(200);
+    expect(body.data.counts.success).toBe(1);
+    // 暦日の入金期限は当日 23:59:59 JST まで開けておく (§6-1)
+    expect(state.issuedPayments).toEqual([
+      { targetId: 'app-1', dueAt: '2026-08-26T23:59:59.000+09:00' },
+    ]);
+    expect(state.runNotifications[0].rendered_content).toBe(
+      '応募者 app-1 様 お支払いはこちら http://localhost/pay/tok-app-1',
+    );
+    expect(state.canceledPayments).toEqual([]);
+  });
+
+  test('手入力変数で payment_url を上書きできないべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+
+    const res = await testThenSend({
+      ...PAYMENT_BODY,
+      variables: { payment_url: 'https://evil.example/pay' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(state.runNotifications[0].rendered_content).toContain('/pay/tok-app-1');
+    expect(state.runNotifications[0].rendered_content).not.toContain('evil.example');
+  });
+
+  test('繰り上げは期限指定なしで発行し、送信後に実期限へ寄せるべき', async () => {
+    state.template = { ...PAYMENT_TEMPLATE, message_content: '{{name}} 様 {{payment_url}}' };
+    state.rows = [row({ id: 'app-1', status: 'promoted' })];
+
+    const res = await testThenSend({
+      cohort: '202610',
+      round: 1,
+      type: 'promoted',
+      templateId: 'tpl-1',
+      variables: {},
+    });
+
+    expect(res.status).toBe(200);
+    // 発行時は入金期限の指定なしで +48h の暫定値が入り、送信成功後に寄せ直す。
+    // 「通知行に刻んだ期限と同一文字列であること」は juku-notifier の単体側で見る
+    expect(state.issuedPayments.length).toBe(1);
+    expect(state.dueAtUpdates).toEqual([
+      { paymentId: 'pay-app-1', dueAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*\+09:00$/) },
+    ]);
+  });
+
+  test('無効化されたリンクの宛先には送らず failed で確定すべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+    state.paymentLinks.set('app-1', {
+      token: 'tok-app-1',
+      purpose: 'juku_tuition',
+      target_id: 'app-1',
+      revoked: 1,
+    });
+
+    const res = await testThenSend(PAYMENT_BODY);
+    const body = await res.json<{ data: { counts: Record<string, number> } }>();
+
+    expect(res.status).toBe(200);
+    expect(body.data.counts.failed).toBe(1);
+    expect(state.issuedPayments).toEqual([]);
+    // run は閉じられる — 通知行を作らないと expected_targets が埋まらず running が残る
+    expect(state.runNotifications.length).toBe(1);
+    expect(state.runNotifications[0].result).toBe('failed');
+  });
+
+  test('決済商品マスタが未設定なら発行せず failed で確定すべき', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+    state.paymentPurpose = null;
+
+    const res = await testThenSend(PAYMENT_BODY);
+    const body = await res.json<{ data: { counts: Record<string, number> } }>();
+
+    expect(res.status).toBe(200);
+    expect(body.data.counts.failed).toBe(1);
+    expect(state.issuedPayments).toEqual([]);
+  });
+
+  test('テスト送信では決済を発行しないべき (判断 #9)', async () => {
+    state.template = PAYMENT_TEMPLATE;
+    state.rows = [row({ id: 'app-1' })];
+
+    const res = await send('/api/juku/notifications/test', PAYMENT_BODY);
+
+    expect(res.status).toBe(200);
+    expect(state.issuedPayments).toEqual([]);
+    expect(state.paymentLinks.size).toBe(0);
   });
 });

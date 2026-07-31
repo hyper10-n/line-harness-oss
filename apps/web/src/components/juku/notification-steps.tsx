@@ -6,7 +6,7 @@ import type {
   JukuNotificationType,
   JukuNotificationTypeSummary,
 } from '@/lib/api'
-import { STATUS_SHORT_LABELS } from './constants'
+import { STATUS_SHORT_LABELS, todayJstDate } from './constants'
 import {
   NOTIFICATION_TARGET_LABELS,
   NOTIFICATION_TYPE_LABELS,
@@ -322,6 +322,40 @@ export function TemplatePicker({
           </option>
         ))}
       </select>
+    </label>
+  )
+}
+
+/**
+ * 入金締切の入力 (決済 §7)。決済リンクを含む当選通知でだけ出す。
+ *
+ * **この 1 つの入力から決済行の期限と本文の日付の両方を導出する**。別々に持つと
+ * 「本文には 8/26 と書いてあるのに決済は 8/20 で失効する」という食い違いが作れて
+ * しまい、本文の日付は自由文なのでサーバー側では検出できない。
+ */
+export function PaymentDueAtInput({
+  value,
+  onChange,
+}: {
+  value: string
+  onChange: (date: string) => void
+}) {
+  return (
+    <label className="block text-xs text-gray-600">
+      入金締切（必須）
+      <input
+        type="date"
+        value={value}
+        // 年の打ち間違えで過去日を入れると、発行した瞬間に失効した ¥98,000 の
+        // リンクを当選者全員へ送ることになる。サーバも 400 で弾くが、入力段で
+        // 気づけるほうがよい (P1-RT3)
+        min={todayJstDate()}
+        onChange={(e) => onChange(e.target.value)}
+        className="mt-1 block w-full min-h-[44px] border border-gray-300 rounded px-2 text-sm"
+      />
+      <span className="mt-1 block text-[11px] text-gray-400">
+        当日 23:59 まで支払えます。本文の「入金期限」の既定文面もこの日付から入ります
+      </span>
     </label>
   )
 }
