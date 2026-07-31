@@ -189,6 +189,15 @@ export async function authMiddleware(c: Context<Env>, next: Next): Promise<Respo
     path.startsWith('/auth/') ||
     path === '/setup' ||
     path === '/api/integrations/stripe/webhook' ||
+    // 決済 LIFF の Session 発行 (決済実装要件定義書 §6-3)。API キーではなく LIFF の
+    // ID トークンで本人を確定する (ハンドラ側で必須検証)。entitlement とは異なり
+    // token 自体が第三者に渡り得るため、レート制限は IP キーで別途絞る
+    path === '/api/pay/session' ||
+    // 診断側からの開放可否照会 (決済実装要件定義書 §10-1)。管理 API キーではなく
+    // 専用の共有 Bearer 2 世代で認証するため、ここは素通しにしてハンドラ側で
+    // 検証する。GET 限定 — パスだけで skip すると将来この path に生えた
+    // 更新系まで無認証で通る
+    (c.req.method === 'GET' && path === '/api/juku/entitlement') ||
     path.match(/^\/api\/webhooks\/incoming\/[^/]+\/receive$/) ||
     path.match(/^\/api\/forms\/[^/]+\/submit$/) ||
     path.match(/^\/api\/forms\/[^/]+\/opened$/) ||

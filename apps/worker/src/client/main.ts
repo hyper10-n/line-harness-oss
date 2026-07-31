@@ -14,10 +14,12 @@
  *   ?page=book        — booking page (calendar slot picker, Google Calendar)
  *   ?page=salon-book  — salon booking flow (React, dynamic-imported)
  *   ?page=affiliate   — affiliate self-serve page (React, dynamic-imported)
+ *   ?page=pay         — Stripe Checkout Session issuance (決済実装要件定義書 §6-3)
  */
 
 import { initBooking } from './booking.js';
 import { initForm } from './form.js';
+import { initPay } from './pay.js';
 import { safeRedirectTarget } from '../lib/safe-redirect.js';
 
 declare const liff: {
@@ -597,6 +599,8 @@ async function main() {
       const params = new URLSearchParams(window.location.search);
       const formId = params.get('id');
       await initForm(formId);
+    } else if (page === 'pay') {
+      await initPay();
     } else if (!page) {
       await linkAndAddFlow();
     } else {

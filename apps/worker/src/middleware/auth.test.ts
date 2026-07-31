@@ -315,3 +315,35 @@ describe('forms definition path skips auth for GET only', () => {
     expect(res.status).toBe(401);
   });
 });
+
+// 決済実装要件定義書 §10-1: 診断側は専用の共有 Bearer 2 世代で認証するので、
+// 管理 API キーの検証はここでは通さずハンドラへ委ねる。素通しは GET だけ
+describe('entitlement path skips auth for GET only', () => {
+  function entitlementApp() {
+    const a = new Hono<Env>();
+    a.use('*', authMiddleware);
+    a.get('/api/juku/entitlement', (c) => c.json({ success: true, data: 'get' }));
+    a.post('/api/juku/entitlement', (c) => c.json({ success: true, data: 'post' }));
+    a.get('/api/juku/applications', (c) => c.json({ success: true, data: 'applications' }));
+    return a;
+  }
+
+  test('GET without an admin key passes (専用トークンはハンドラが検証する)', async () => {
+    const res = await entitlementApp().request('/api/juku/entitlement?externalId=x', {}, env());
+    expect(res.status).toBe(200);
+  });
+
+  test('POST on the same path is rejected with 401', async () => {
+    const res = await entitlementApp().request(
+      '/api/juku/entitlement',
+      { method: 'POST' },
+      env(),
+    );
+    expect(res.status).toBe(401);
+  });
+
+  test('他の /api/juku/* は素通しにならない', async () => {
+    const res = await entitlementApp().request('/api/juku/applications', {}, env());
+    expect(res.status).toBe(401);
+  });
+});

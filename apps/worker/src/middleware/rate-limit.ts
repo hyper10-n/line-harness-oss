@@ -65,6 +65,9 @@ function check(key: string, max: number, windowMs: number): { ok: boolean; remai
 const UNAUTHENTICATED_PATTERNS: Array<string | RegExp> = [
   '/webhook',
   /^\/api\/forms\/[^/]+\/submit$/,
+  // 決済実装要件定義書 §3: IP キー (LIFF の ID トークンを認証キー扱いすると全利用者
+  // が同一バケットになる)。entitlement はサーバ間の Bearer 呼び出しなので追加しない
+  '/api/pay/session',
 ];
 
 function isUnauthenticatedPath(path: string): boolean {
