@@ -73,6 +73,23 @@ jobs:
           VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
           VITE_BOT_BASIC_ID: ${{ vars.VITE_BOT_BASIC_ID }}
           VITE_CALENDAR_CONNECTION_ID: ${{ vars.VITE_CALENDAR_CONNECTION_ID }}
+      # 新コードの公開前に secrets を揃える（§16「投入 → デプロイの順」）。
+      # 逆順にすると STRIPE_WEBHOOK_SECRET 不在で webhook が fail-closed の 503 に
+      # 落ちる窓ができるため、ここは continue-on-error にせず失敗させてデプロイを止める
+      - name: Sync worker secrets (pre-deploy)
+        working-directory: apps/worker
+        env:
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          PAY_LIFF_ID: ${{ secrets.PAY_LIFF_ID }}
+          ENTITLEMENT_TOKEN_CURRENT: ${{ secrets.ENTITLEMENT_TOKEN_CURRENT }}
+          ENTITLEMENT_TOKEN_PREVIOUS: ${{ secrets.ENTITLEMENT_TOKEN_PREVIOUS }}
+          HANDOFF_SECRETS: ${{ secrets.HANDOFF_SECRETS }}
+          HANDOFF_SIGNING_KID: ${{ secrets.HANDOFF_SIGNING_KID }}
+          DIAGNOSIS_LIFF_ID: ${{ secrets.DIAGNOSIS_LIFF_ID }}
+          DIAGNOSIS_RESULTS_URL: ${{ secrets.DIAGNOSIS_RESULTS_URL }}
+          DIAGNOSIS_RESULTS_TOKEN: ${{ secrets.DIAGNOSIS_RESULTS_TOKEN }}
+        run: ./sync-secrets.sh
       - run: npx wrangler deploy --config dist/line_harness/wrangler.json
         working-directory: apps/worker
 
