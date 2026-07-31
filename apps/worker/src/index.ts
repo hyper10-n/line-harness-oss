@@ -62,6 +62,7 @@ import { conversations } from './routes/conversations.js';
 // インボックス機能 (/api/inbox/unanswered) に置き換えたため削除。
 // DB テーブル notification_rules / notifications は archive 目的で残してある。
 import { stripe } from './routes/stripe.js';
+import { payments } from './routes/payments.js';
 import { health } from './routes/health.js';
 import { automations } from './routes/automations.js';
 import { richMenus } from './routes/rich-menus.js';
@@ -118,6 +119,30 @@ export type Env = {
     // 503 で拒否する (このエンドポイントは auth をスキップする公開経路のため、
     // 署名検証なしで本文を信頼できない)。
     STRIPE_WEBHOOK_SECRET?: string;
+    // Stripe Checkout Session / Customer の作成用 (決済実装要件定義書 §3)。
+    // **未設定なら発行系 API がエラー応答**を返す (勝手に無課金で通さない)。
+    // 検証は test キー (sk_test_) で行い、本番キーの投入はプロビジョニング作業。
+    STRIPE_SECRET_KEY?: string;
+    // `/pay` LIFF ページ起動用 (決済実装要件定義書 §3・§6-3)。塾応募フォームと同一の
+    // LIFF ID を設定する — 未指定だと `detectLiffId()` が旧 LIFF にフォールバックし
+    // 本人一致検証が全件失敗する。**未設定なら /pay/:token・/api/pay/session はエラー応答**。
+    PAY_LIFF_ID?: string;
+    // 診断側 → CRM の開放可否照会 (決済実装要件定義書 §10-1・docs/50 §5-3) の
+    // 共有 Bearer。**2 世代併存**で無停止ローテーションする (docs/51 §6)。
+    // **未設定なら entitlement は 401** (空文字と一致させない)。
+    ENTITLEMENT_TOKEN_CURRENT?: string;
+    ENTITLEMENT_TOKEN_PREVIOUS?: string;
+    // 診断案内ハンドオフ JWT の署名 (§10-3・docs/50 §4-1)。HANDOFF_SECRETS は
+    // JSON `{"<kid>":"<secret>"}`、HANDOFF_SIGNING_KID が現行の kid。
+    // **未設定なら発行 API がエラー応答** (別の kid で代替署名はしない)。
+    HANDOFF_SECRETS?: string;
+    HANDOFF_SIGNING_KID?: string;
+    // 診断案内 URL の LIFF (`https://liff.line.me/{id}/apply?handoff=…` — docs/51 §2)
+    DIAGNOSIS_LIFF_ID?: string;
+    // 結果提供 API の pull (決済実装要件定義書 §11-1・docs/50 §5-1)。
+    // **どちらか未設定なら診断同期は完全 no-op** (現行と同じ縮退)。
+    DIAGNOSIS_RESULTS_URL?: string;
+    DIAGNOSIS_RESULTS_TOKEN?: string;
     // 集客ファネル — maginavi 説明会申込の export API (ファネル実装要件定義書 §4)。
     // **未設定なら同期は完全 no-op** (maginavi 未公開の間も CRM は正常稼働する)。
     // worker 本体の secrets は CI 同期の仕組みが無いので手動 `wrangler secret put`。
@@ -195,6 +220,7 @@ app.route('/', templates);
 app.route('/', chats);
 app.route('/', conversations);
 app.route('/', stripe);
+app.route('/', payments);
 app.route('/', health);
 app.route('/', automations);
 app.route('/', richMenus);
@@ -726,6 +752,21 @@ body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;backgroun
 // Convenience redirect for /book path
 app.get('/book', (c) => c.redirect('/?page=book'));
 
+// `/pay/:token` (決済実装要件定義書 §6-3)。**GET 無副作用の 302 のみ** — LINE の
+// link preview が GET を先読みしても Session 発行・open_count 加算が起きない
+// (P2 残課題「link preview の GET 先読み」の解消)。`liffId` の付与は必須:
+// 付けないと `detectLiffId()` が塾とは別の旧 LIFF にフォールバックし、
+// `liff.getIDToken()` が旧チャネルの ID トークンを返して本人一致検証が全件失敗する。
+app.get('/pay/:token', (c) => {
+  const liffId = c.env.PAY_LIFF_ID;
+  if (!liffId) {
+    console.error('[pay] PAY_LIFF_ID is not configured');
+    return c.json({ success: false, error: 'PAY_LIFF_ID is not configured' }, 503);
+  }
+  const token = c.req.param('token');
+  return c.redirect(`/?page=pay&token=${encodeURIComponent(token)}&liffId=${encodeURIComponent(liffId)}`, 302);
+});
+
 // URL（パス or クエリ）からイベント/フォーム等のレコードを引いて OGP HTML を組み立てる。
 // LIFF アプリの共有 URL は実際には `https://liff.line.me/<LIFF_ID>/?page=event&id=<id>`
 // 形式で、Worker に届くときは pathname が `/`、クエリに `page` `id` `liffId` が乗る。
@@ -949,6 +990,211 @@ async function scheduled(
     console.error('Insight fetch error:', e);
   }
 
+  // 決済ブロック — **毎分 tick 専用** (決済実装要件定義書 §9 / 判断 #19)。
+  //
+  // `event.cron` の明示ガードが要る: 無条件に置くと 6h tick の invocation でも走り、
+  // 「6h には載せない」という設計と矛盾して二重起動になる。
+  //
+  // 実行順は判断 #19 で固定されている (反映 → effects → 期限切れ化 → 層 1 →
+  // 自動辞退 → C6a)。ここに置いてあるのは反映と effects で、残りは後続
+  // マイルストーンが同じブロックへ順に足す。個別 try/catch で隔離するのは §17 の
+  // 規律 — 自身の例外で他ジョブを道連れにしない。
+  if (event.cron === '* * * * *') {
+    // **文数予算は 1 カウンタを全決済ジョブで共有する** (§9)。ジョブごとに別予算を
+    // 持つと合算で Workers の subrequest 上限を超える — 同じ invocation には既存の
+    // 毎分 cron 群が同居しているので、決済ブロックは 300 に収めて 700 を残す。件数上限は
+    // PAYMENT_JOB_LIMIT が唯一の正で、Σ(limit×cost) ≤ 300 を機械テストで固定している
+    // (RT-P2-2)。予算は invocation ごとに作る (warm isolate 間で残余を持ち越さない)
+    const { createPaymentBudget, PAYMENT_JOB_LIMIT } = await import('./services/payment-webhook.js');
+    const paymentBudget = createPaymentBudget();
+
+    try {
+      const { runStripeEventApply } = await import('./services/payment-webhook.js');
+      const { applyScoring } = await import('@line-crm/db');
+      const { fireEvent } = await import('./services/event-bus.js');
+      const { resolveStripeClient } = await import('./services/stripe-client.js');
+      // livemode 一致検証 (RT-P2-1) の期待値をキーから導く。未設定なら未指定 = 検証しない
+      const applyStripe = resolveStripeClient(env);
+      const result = await runStripeEventApply(
+        env.DB,
+        {
+          legacy: { applyScoring, fireEvent },
+          expectedLivemode: applyStripe ? ((applyStripe.livemode ? 1 : 0) as 0 | 1) : undefined,
+        },
+        { budget: paymentBudget },
+      );
+      if (result.claimed > 0 || result.recovered > 0 || result.deferred > 0) {
+        console.log(
+          `[payment-webhook-apply] claimed=${result.claimed} done=${result.done} ` +
+            `ignored=${result.ignored} failed=${result.failed} recovered=${result.recovered} ` +
+            `deferred=${result.deferred}`,
+        );
+      }
+    } catch (e) {
+      console.error('payment-webhook-apply error:', e);
+    }
+
+    // 後続作用 (§8)。反映の後に置くのは、同じ tick で paid になった行を
+    // 待たせずに拾うため。件数上限は PAYMENT_JOB_LIMIT (1 件 20 文と高いので少数)
+    try {
+      const { buildPaymentEffectsDeps, runPaymentEffects } = await import(
+        './services/payment-effects.js'
+      );
+      const deps = await buildPaymentEffectsDeps(env);
+      const result = await runPaymentEffects(env.DB, deps, {
+        limit: PAYMENT_JOB_LIMIT.effects,
+        budget: paymentBudget,
+      });
+      if (result.claimed > 0 || result.recovered > 0 || result.deferred > 0) {
+        console.log(
+          `[payment-effects] claimed=${result.claimed} done=${result.done} ` +
+            `failed=${result.failed} recovered=${result.recovered} deferred=${result.deferred}`,
+        );
+      }
+    } catch (e) {
+      console.error('payment-effects error:', e);
+    }
+
+    // 期限切れ化 (§9-1)。**自動辞退とは別段**で、間に層 1 の救済照会を挟む
+    // (判断 #19)。ここで expired_at を刻み、猶予窓の計時を始める
+    try {
+      const { runPaymentExpiry } = await import('./services/payment-expiry.js');
+      const result = await runPaymentExpiry(env.DB, { budget: paymentBudget });
+      if (result.expired > 0 || result.deferred > 0) {
+        console.log(`[payment-expiry] expired=${result.expired} deferred=${result.deferred}`);
+      }
+    } catch (e) {
+      console.error('payment-expiry error:', e);
+    }
+
+    // リコンシリエーション層 1 (§12-5)。**自動辞退より前**に置くことが要件 —
+    // 未反映入金の救済照会を先に済ませないと「入金は済んでいるのに辞退だけ進む」
+    // 方向へ倒れる (判断 #19)。Stripe キー未設定なら黙って飛ばす
+    try {
+      const { resolveStripeClient } = await import('./services/stripe-client.js');
+      const stripe = resolveStripeClient(env);
+      if (stripe) {
+        const { runPaymentReconcile } = await import('./services/payment-reconcile.js');
+        const { applyScoring } = await import('@line-crm/db');
+        const { fireEvent } = await import('./services/event-bus.js');
+        // 層 1 は effects の**後**に走るので、ここで救済した入金を放置すると
+        // 受講確定・完了通知が次 tick まで丸 1 分遅れる。救済分だけその場で流す
+        const rescued: string[] = [];
+        const result = await runPaymentReconcile(
+          env.DB,
+          {
+            stripe,
+            legacy: { applyScoring, fireEvent },
+            // 層 1 の救済 paid も §5-4 と同じ経路なので livemode 一致検証を効かせる
+            // (RT-P2-1)。applyReconciledSession → applyPaidEvent まで deps で届く
+            expectedLivemode: (stripe.livemode ? 1 : 0) as 0 | 1,
+            onPaid: (paymentId) => rescued.push(paymentId),
+          },
+          { budget: paymentBudget },
+        );
+        if (rescued.length > 0) {
+          const { PAYMENT_JOB_COST } = await import('./services/payment-webhook.js');
+          const { buildPaymentEffectsDeps, runPaymentEffectsFor } = await import(
+            './services/payment-effects.js'
+          );
+          const effectsDeps = await buildPaymentEffectsDeps(env);
+          // 救済 effects ループにも件数上限を掛ける (RT-P2-2)。上限なしだと Σ の勘定に
+          // 入らず共有予算 300 を超え得る。溢れた救済入金は通常 effects が次 tick で拾う
+          let rescueRun = 0;
+          for (const paymentId of rescued) {
+            if (rescueRun >= PAYMENT_JOB_LIMIT.rescueEffects) break;
+            if (paymentBudget.remaining < PAYMENT_JOB_COST.effects) break;
+            paymentBudget.consume(PAYMENT_JOB_COST.effects);
+            rescueRun += 1;
+            await runPaymentEffectsFor(env.DB, paymentId, effectsDeps);
+          }
+        }
+        if (
+          result.recovered > 0 ||
+          result.cleared > 0 ||
+          result.failed > 0 ||
+          result.deferred > 0
+        ) {
+          console.log(
+            `[payment-reconcile] checked=${result.checked} recovered=${result.recovered} ` +
+              `cleared=${result.cleared} failed=${result.failed} deferred=${result.deferred}`,
+          );
+        }
+      }
+    } catch (e) {
+      console.error('payment-reconcile error:', e);
+    }
+
+    // 自動辞退 (§9-2)。猶予窓 (判断 #23) を過ぎてなお未入金の応募だけが対象で、
+    // 猶予中に救済された行は live 行条件で自然に外れる
+    try {
+      const { runPaymentAutoWithdraw } = await import('./services/payment-expiry.js');
+      const result = await runPaymentAutoWithdraw(
+        env.DB,
+        { push: { defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN, workerUrl: env.WORKER_URL } },
+        { budget: paymentBudget },
+      );
+      if (result.withdrawn > 0 || result.deferred > 0 || result.budgetDeferred > 0) {
+        console.log(
+          `[payment-auto-withdraw] withdrawn=${result.withdrawn} deferred=${result.deferred} ` +
+            `budgetDeferred=${result.budgetDeferred}`,
+        );
+      }
+    } catch (e) {
+      console.error('payment-auto-withdraw error:', e);
+    }
+
+    // 入金リマインド (§9-3)。期限「前」の未入金が対象で、期限切れ化・自動辞退とは
+    // 対象が重ならないため実行順は結果に影響しない。C6a は判断 #19 で最後に固定
+    try {
+      const { runPaymentReminder } = await import('./services/payment-expiry.js');
+      const { getLineAccountById } = await import('@line-crm/db');
+      const result = await runPaymentReminder(
+        env.DB,
+        {
+          accessTokenFor: async (lineAccountId) =>
+            (await getLineAccountById(env.DB, lineAccountId))?.channel_access_token ??
+            env.LINE_CHANNEL_ACCESS_TOKEN,
+        },
+        { budget: paymentBudget },
+      );
+      if (result.sent > 0 || result.failed > 0 || result.budgetDeferred > 0) {
+        console.log(
+          `[payment-reminder] sent=${result.sent} failed=${result.failed} ` +
+            `skipped=${result.skipped} budgetDeferred=${result.budgetDeferred}`,
+        );
+      }
+    } catch (e) {
+      console.error('payment-reminder error:', e);
+    }
+
+    // C6a: 突合成立時の結果 URL 送信 (§11-6)。判断 #19 の実行順で最後に置く。
+    // 突合成立時の inline push は最適化で、欠けた分をここが完遂させる
+    try {
+      const { runJukuDiagnosisResultUrlSend } = await import(
+        './services/juku-diagnosis-sync.js'
+      );
+      const { getLineAccountById } = await import('@line-crm/db');
+      const result = await runJukuDiagnosisResultUrlSend(
+        env.DB,
+        {
+          accessTokenFor: async (lineAccountId) =>
+            (await getLineAccountById(env.DB, lineAccountId))?.channel_access_token ??
+            env.LINE_CHANNEL_ACCESS_TOKEN,
+        },
+        { limit: PAYMENT_JOB_LIMIT.resultUrl, budget: paymentBudget },
+      );
+      if (result.sent > 0 || result.failed > 0 || result.budgetDeferred > 0) {
+        console.log(
+          `[juku-diagnosis-c6a] sent=${result.sent} failed=${result.failed} ` +
+            `skipped=${result.skipped} budgetDeferred=${result.budgetDeferred}`,
+        );
+      }
+    } catch (e) {
+      console.error('juku-diagnosis-c6a error:', e);
+    }
+  }
+
   // Booking expirer — runs only on the 6h cron tick.
   if (event.cron === '0 */6 * * *') {
     try {
@@ -1031,10 +1277,29 @@ async function scheduled(
   // 何も触らない (連携状態のキーも作らない — 作ると画面が「連携停止中」を出す)。
   if (event.cron === '0 */6 * * *') {
     try {
-      const result = await syncJukuDiagnosis(env.DB, env);
+      const { getLineAccountById } = await import('@line-crm/db');
+      const { sendJukuDiagnosisResultUrlFor } = await import(
+        './services/juku-diagnosis-sync.js'
+      );
+      const result = await syncJukuDiagnosis(env.DB, env, {
+        // C6a の inline push (§11-6)。失敗しても毎分 runner が完遂を保証するので、
+        // ここでの例外で同期を巻き戻さない
+        onMatched: async (row) => {
+          try {
+            await sendJukuDiagnosisResultUrlFor(env.DB, row.id, {
+              accessTokenFor: async (lineAccountId) =>
+                (await getLineAccountById(env.DB, lineAccountId))?.channel_access_token ??
+                env.LINE_CHANNEL_ACCESS_TOKEN,
+            });
+          } catch (e) {
+            console.error('juku-diagnosis-c6a inline push error:', e);
+          }
+        },
+      });
       if (!result.skipped) {
         console.log(
-          `[juku-diagnosis-sync] fetched=${result.fetched} created=${result.created} auto_linked=${result.autoLinked}`,
+          `[juku-diagnosis-sync] fetched=${result.fetched} created=${result.created} ` +
+            `auto_linked=${result.autoLinked} rejected=${result.rejected} unmatched=${result.unmatched}`,
         );
       }
     } catch (e) {
