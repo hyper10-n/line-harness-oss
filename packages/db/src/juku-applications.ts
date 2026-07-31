@@ -46,6 +46,9 @@ export interface JukuApplicationRow {
   integrity_error: string | null;
   rev: string;
   confirmation_status: 'pending' | 'sending' | 'sent' | 'failed';
+  /** 受講資格喪失の裁定時刻 (056)。非 null かつ confirmed 経験ありで entitlement が revoked */
+  entitlement_revoked_at: string | null;
+  entitlement_revoked_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -689,6 +692,23 @@ export interface JukuDiagnosisRow {
   superseded: number;
   archived: number;
   created_at: string;
+  // ─── 封筒メタデータ 7 項目 (056・決済実装要件定義書 §11-6) ───
+  cohort: string | null;
+  schema_version: number | null;
+  engine_version: string | null;
+  dataset_version: string | null;
+  respondent_display_name: string | null;
+  child_gender: string | null;
+  result_url: string | null;
+  /** 封筒が主張する応募 ID。突合不成立でも原文を残す (§11-2) */
+  envelope_application_id: string | null;
+  // ─── C6a: 結果 URL の本人送信 (§11-6) ───
+  result_url_send_state: 'sending' | 'sent' | 'failed' | null;
+  result_url_sent_at: string | null;
+  result_url_send_attempts: number;
+  result_url_claimed_at: string | null;
+  /** 未突合事由・内容差分・lineUserId 不一致 (生文字列・CAS 解消) */
+  integrity_error: string | null;
 }
 
 /** 応募に紐づく診断結果 (最新 + 過去分)。M2 の取り込み経路は未開通なので通常は空 */
@@ -877,6 +897,70 @@ export async function patchJukuApplication(
   }
 
   const results = await db.batch(statements);
+  return { applied: (results[0]?.meta?.changes ?? 0) > 0 };
+}
+
+// ─── 受講資格喪失の裁定 (決済実装要件定義書 §10-2) ─────────────────────────────
+
+export interface JukuEntitlementAdjudicationInput {
+  applicationId: string;
+  expectedRev: string;
+  action: 'revoke' | 'restore';
+  reason: string;
+  actor: JukuActorInput;
+}
+
+/**
+ * 受講資格の剥奪 / 回復。列の書き換えと台帳 INSERT を同一バッチに載せる
+ * (§4.2 の履歴と同じ原則 — 状態だけ変わって記録が残らない / その逆を作らない)。
+ *
+ * rev の CAS に加えて **現在の状態そのもの**も条件に入れる: 二重 revoke が
+ * 通ると最初の裁定時刻と理由が上書きされ、台帳と列が食い違う。
+ */
+export async function adjudicateJukuEntitlement(
+  db: D1Database,
+  input: JukuEntitlementAdjudicationInput,
+): Promise<{ applied: boolean }> {
+  const now = jstNow();
+  const newRev = crypto.randomUUID();
+  const revoking = input.action === 'revoke';
+
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE juku_applications
+            SET entitlement_revoked_at = ?, entitlement_revoked_reason = ?, rev = ?, updated_at = ?
+          WHERE id = ? AND rev = ?
+            AND entitlement_revoked_at IS ${revoking ? 'NULL' : 'NOT NULL'}`,
+      )
+      .bind(
+        revoking ? now : null,
+        revoking ? input.reason : null,
+        newRev,
+        now,
+        input.applicationId,
+        input.expectedRev,
+      ),
+    db
+      .prepare(
+        `INSERT INTO juku_entitlement_adjudications
+           (id, application_id, action, reason, actor_staff_id, actor_name, created_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM juku_applications WHERE id = ? AND rev = ?)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        input.applicationId,
+        input.action,
+        input.reason,
+        input.actor.actorStaffId,
+        input.actor.actorName,
+        now,
+        input.applicationId,
+        newRev,
+      ),
+  ]);
+
   return { applied: (results[0]?.meta?.changes ?? 0) > 0 };
 }
 
@@ -1074,3 +1158,48 @@ export async function listJukuOrphanSubmissions(
   return result.results;
 }
 
+
+/** 受講資格の裁定記録 1 件 (§10-2 の専用台帳。運用画面 §12-3 が読む) */
+export interface JukuEntitlementAdjudicationRow {
+  id: string;
+  application_id: string;
+  action: 'revoke' | 'restore';
+  reason: string;
+  actor_staff_id: string | null;
+  actor_name: string | null;
+  created_at: string;
+}
+
+/**
+ * 裁定履歴。`applicationId` 指定で 1 応募分、省略時は cohort 全体を新しい順に。
+ * 応募の氏名は持たない（台帳は裁定の事実だけを持ち、表示側が応募と突き合わせる）。
+ */
+export async function listJukuEntitlementAdjudications(
+  db: D1Database,
+  input: { applicationId?: string; cohort?: string; limit?: number } = {},
+): Promise<JukuEntitlementAdjudicationRow[]> {
+  const conditions: string[] = [];
+  const binds: unknown[] = [];
+  if (input.applicationId) {
+    conditions.push('j.application_id = ?');
+    binds.push(input.applicationId);
+  }
+  if (input.cohort) {
+    conditions.push('a.cohort = ?');
+    binds.push(input.cohort);
+  }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const result = await db
+    .prepare(
+      `SELECT j.id, j.application_id, j.action, j.reason, j.actor_staff_id, j.actor_name,
+              j.created_at
+         FROM juku_entitlement_adjudications j
+         JOIN juku_applications a ON a.id = j.application_id
+         ${where}
+        ORDER BY j.created_at DESC
+        LIMIT ?`,
+    )
+    .bind(...binds, input.limit ?? 200)
+    .all<JukuEntitlementAdjudicationRow>();
+  return result.results ?? [];
+}

@@ -61,7 +61,9 @@
     "052_backfill_friends_line_account_id.sql",
     "053_juku_selection.sql",
     "054_forms_juku_columns.sql",
-    "055_juku_funnel.sql"
+    "055_juku_funnel.sql",
+    "056_payments.sql",
+    "057_payments_cv_fired_at.sql"
   ],
-  "migrationCount": 62
+  "migrationCount": 64
 }

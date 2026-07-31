@@ -566,7 +566,7 @@ CREATE TABLE juku_applications (
   confirmation_status TEXT NOT NULL DEFAULT 'pending'
                         CHECK (confirmation_status IN ('pending', 'sending', 'sent', 'failed')),
   created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
-  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')), entitlement_revoked_at     TEXT, entitlement_revoked_reason TEXT,
   -- 別期・実在しないクラスへの配席を DB が拒否する
   FOREIGN KEY (cohort, class_code) REFERENCES juku_classes (cohort, code)
 );
@@ -580,6 +580,16 @@ CREATE TABLE juku_classes (
   PRIMARY KEY (cohort, code)
 );
 
+CREATE TABLE juku_diagnosis_intake_errors (
+  id               TEXT PRIMARY KEY,
+  received_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- 検証失敗の事由 (生文字列・CAS 解消)
+  reason           TEXT NOT NULL,
+  -- マスク済み要約 (externalId 有無・jukuApplicationId 等。payload 本文は入れない)
+  envelope_summary TEXT,
+  resolved         INTEGER NOT NULL DEFAULT 0 CHECK (resolved IN (0, 1))
+);
+
 CREATE TABLE juku_diagnosis_results (
   id             TEXT PRIMARY KEY,
   external_id    TEXT NOT NULL UNIQUE,
@@ -591,6 +601,17 @@ CREATE TABLE juku_diagnosis_results (
   link_kind      TEXT CHECK (link_kind IS NULL OR link_kind IN ('auto', 'manual')),
   superseded     INTEGER NOT NULL DEFAULT 0 CHECK (superseded IN (0, 1)),
   archived       INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+, cohort                  TEXT, schema_version          INTEGER, engine_version          TEXT, dataset_version         TEXT, respondent_display_name TEXT, child_gender            TEXT, result_url              TEXT, envelope_application_id TEXT, result_url_send_state    TEXT
+  CHECK (result_url_send_state IS NULL OR result_url_send_state IN ('sending','sent','failed')), result_url_sent_at       TEXT, result_url_send_attempts INTEGER NOT NULL DEFAULT 0, result_url_claimed_at    TEXT, integrity_error          TEXT);
+
+CREATE TABLE juku_entitlement_adjudications (
+  id             TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL REFERENCES juku_applications (id),
+  action         TEXT NOT NULL CHECK (action IN ('revoke', 'restore')),
+  reason         TEXT NOT NULL,
+  actor_staff_id TEXT,
+  actor_name     TEXT,
   created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
 );
 
@@ -848,6 +869,89 @@ CREATE TABLE outgoing_webhooks (
   updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
 );
 
+CREATE TABLE payment_links (
+  -- 128bit 乱数の base64url (§6-1)
+  token        TEXT PRIMARY KEY,
+  purpose      TEXT NOT NULL REFERENCES payment_purposes (code),
+  target_id    TEXT NOT NULL,
+  revoked      INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+  open_count   INTEGER NOT NULL DEFAULT 0,
+  last_open_at TEXT,
+  created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (purpose, target_id)
+);
+
+CREATE TABLE payment_notifications (
+  id                TEXT PRIMARY KEY,
+  payment_id        TEXT NOT NULL REFERENCES payments (id),
+  kind              TEXT NOT NULL CHECK (kind IN ('link','reminder','paid','expired')),
+  result            TEXT NOT NULL DEFAULT 'sending'
+                      CHECK (result IN ('sending','success','failed','unknown')),
+  sent_friend_id    TEXT,
+  sent_line_user_id TEXT,
+  rendered_content  TEXT,
+  messages_log_id   TEXT,
+  failure_reason    TEXT,
+  rev               TEXT NOT NULL,
+  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE (payment_id, kind)
+);
+
+CREATE TABLE payment_purposes (
+  code           TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  default_amount INTEGER NOT NULL CHECK (default_amount > 0),
+  currency       TEXT NOT NULL DEFAULT 'jpy',
+  kind           TEXT NOT NULL CHECK (kind IN ('issued', 'self_serve')),
+  is_active      INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE TABLE payments (
+  id                    TEXT PRIMARY KEY,
+  purpose               TEXT NOT NULL REFERENCES payment_purposes (code),
+  target_id             TEXT NOT NULL,
+  line_account_id       TEXT NOT NULL REFERENCES line_accounts (id),
+  friend_id             TEXT REFERENCES friends (id),
+  amount                INTEGER NOT NULL CHECK (amount > 0),
+  currency              TEXT NOT NULL DEFAULT 'jpy',
+  status                TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending','paid','expired','canceled','failed','refunded')),
+  due_at                TEXT NOT NULL,
+  stripe_session_id     TEXT UNIQUE,
+  stripe_session_url    TEXT,
+  session_expires_at    TEXT,
+  session_seq           INTEGER NOT NULL DEFAULT 0,
+  session_claimed_at    TEXT,
+  -- 未確定 claim が残した Session 作成パラメータのスナップショット (同キー再送用 — §6-2)
+  session_request       TEXT,
+  -- そのスナップショットが属する seq (回収キーを「現 seq−1」と推定しない — §6-2)
+  session_request_seq   INTEGER,
+  stripe_payment_intent TEXT UNIQUE,
+  stripe_charge_id      TEXT,
+  livemode              INTEGER,
+  paid_at               TEXT,
+  refunded_at           TEXT,
+  refunded_amount       INTEGER,
+  -- 層 1 ポーリングの照会時刻 (再選択の飢餓防止 — §12-5。updated_at の意味を流用しない)
+  session_checked_at    TEXT,
+  -- expired 化の時刻 (自動辞退の猶予窓の起点 — §9-2。updated_at は他の書き込みで動く)
+  expired_at            TEXT,
+  -- canceled 化の時刻 (層 1 の「直近 7 日」判定 — §12-5。expired_at と同じ理由)
+  canceled_at           TEXT,
+  -- 'held' = 人の裁定待ち (canceled→paid 救済 — §5-4)。cron の自動 claim 対象外
+  effects_status        TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (effects_status IN ('pending','running','done','failed','held')),
+  effects_claimed_at    TEXT,
+  effects_attempts      INTEGER NOT NULL DEFAULT 0,
+  effects_error         TEXT,
+  integrity_error       TEXT,
+  rev                   TEXT NOT NULL,
+  created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+, cv_fired_at TEXT);
+
 CREATE TABLE pool_accounts (
   id TEXT PRIMARY KEY,
   pool_id TEXT NOT NULL REFERENCES traffic_pools(id) ON DELETE CASCADE,
@@ -1032,6 +1136,14 @@ CREATE TABLE staff_shifts (
   FOREIGN KEY (staff_id) REFERENCES staff(id)
 );
 
+CREATE TABLE stripe_customers (
+  friend_id          TEXT NOT NULL REFERENCES friends (id),
+  livemode           INTEGER NOT NULL,
+  stripe_customer_id TEXT NOT NULL UNIQUE,
+  created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  PRIMARY KEY (friend_id, livemode)
+);
+
 CREATE TABLE stripe_events (
   id               TEXT PRIMARY KEY,
   stripe_event_id  TEXT NOT NULL UNIQUE,
@@ -1041,7 +1153,8 @@ CREATE TABLE stripe_events (
   currency         TEXT,
   metadata         TEXT,
   processed_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-);
+, process_status TEXT NOT NULL DEFAULT 'ignored'
+  CHECK (process_status IN ('pending','processing','done','failed','ignored')), attempts        INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, processing_at   TEXT, last_error      TEXT, payload         TEXT, stripe_created  INTEGER, api_version     TEXT, livemode        INTEGER, payment_id      TEXT, legacy_applied  INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE tags (
   id         TEXT PRIMARY KEY,
@@ -1251,8 +1364,14 @@ CREATE UNIQUE INDEX idx_juku_diagnosis_current
   ON juku_diagnosis_results (application_id)
   WHERE application_id IS NOT NULL AND superseded = 0;
 
+CREATE INDEX idx_juku_diagnosis_intake_errors_open
+  ON juku_diagnosis_intake_errors (resolved, received_at);
+
 CREATE INDEX idx_juku_diagnosis_line_user
   ON juku_diagnosis_results (line_user_id);
+
+CREATE INDEX idx_juku_entitlement_adjudications_app
+  ON juku_entitlement_adjudications (application_id);
 
 CREATE UNIQUE INDEX idx_juku_notification_runs_active
   ON juku_notification_runs (cohort, type) WHERE status = 'running';
@@ -1286,6 +1405,14 @@ CREATE INDEX idx_notifications_created ON notifications (created_at);
 
 CREATE INDEX idx_notifications_status ON notifications (status);
 
+CREATE INDEX idx_payments_due ON payments (status, due_at);
+
+CREATE INDEX idx_payments_effects ON payments (effects_status)
+  WHERE effects_status IN ('pending', 'failed', 'running');
+
+CREATE UNIQUE INDEX idx_payments_live ON payments (purpose, target_id)
+  WHERE status IN ('pending', 'paid');
+
 CREATE INDEX idx_ref_tracking_friend ON ref_tracking (friend_id);
 
 CREATE INDEX idx_ref_tracking_friend_created ON ref_tracking(friend_id, created_at);
@@ -1315,6 +1442,9 @@ CREATE UNIQUE INDEX idx_staff_members_api_key ON staff_members(api_key);
 CREATE INDEX idx_staff_members_role ON staff_members(role);
 
 CREATE INDEX idx_stripe_events_friend ON stripe_events (friend_id);
+
+CREATE INDEX idx_stripe_events_retry
+  ON stripe_events (process_status, next_attempt_at);
 
 CREATE INDEX idx_stripe_events_type ON stripe_events (event_type);
 

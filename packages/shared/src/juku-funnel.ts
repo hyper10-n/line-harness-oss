@@ -201,6 +201,8 @@ export interface JukuDashboardResponse {
    * 設定パネル専用で、設定キーが無い移管中は null になるため導線から OA が落ちる。
    */
   seminarAccountId: string | null;
+  /** 応募側 OA。塾ファネルのタグ導線 (KPI 8 等) はこの OA に張る */
+  applicationAccountId: string | null;
   funnel: {
     stages: JukuDashboardFunnelStage[];
     /** KPI 3' 未到来分 */
@@ -212,6 +214,10 @@ export interface JukuDashboardResponse {
     attended: string | null;
     notAttended: string | null;
     cancelled: string | null;
+  };
+  /** KPI 8 のクリック導線 (§12-4)。タグ未作成なら null で導線を出さない */
+  paymentTagIds: {
+    paid: string | null;
   };
   daily: {
     days: string[];
@@ -231,6 +237,13 @@ export interface JukuDashboardResponse {
     neverAttended: number;
     /** round 非適用 (定員・配席は cohort 全体の契約) */
     openSeats: number;
+    /**
+     * KPI 8 決済完了数 (§12-4)。`payments.status='paid'` かつ当該 cohort の応募
+     * (distinct target)。**held は除外しない** — 入金は完了しており、金額指標を
+     * 狭めるのは上流ダッシュボード仕様 §4-1 の定義変更に当たる。タグ (§8-3 は
+     * held を除く) との乖離は上流 §4-3 が許容する (数字の正はカード側)
+     */
+    paidCount: number;
   };
   sessions: JukuDashboardSession[];
   health: JukuDashboardHealth;

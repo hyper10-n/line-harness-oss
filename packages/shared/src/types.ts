@@ -772,6 +772,145 @@ export interface StripeEvent {
   currency: string | null;
   metadata: string | null;
   processedAt: string;
+  /** 反映フェーズの状態 (§5-3)。旧 Worker が入れた行は 'ignored' */
+  processStatus: StripeEventProcessStatus;
+  attempts: number;
+  nextAttemptAt: string | null;
+  processingAt: string | null;
+  lastError: string | null;
+  /** event.created (UTC epoch 秒)。DB の JST TEXT 時刻とは別系統 */
+  stripeCreated: number | null;
+  apiVersion: string | null;
+  livemode: number | null;
+  paymentId: string | null;
+  /** 互換 handler の at-most-once マーカー (§5-3) */
+  legacyApplied: number;
+}
+
+/** 反映フェーズの状態 (§5-3) */
+export type StripeEventProcessStatus =
+  | "pending"
+  | "processing"
+  | "done"
+  | "failed"
+  | "ignored";
+
+// -----------------------------------------------------------------------------
+// 決済 (Payment) — 決済・診断連携 F13 実装要件定義書 §2
+// -----------------------------------------------------------------------------
+
+/** 決済目的の種別。issued = 管理側が発行する / self_serve = 本人が購入を開始する */
+export type PaymentPurposeKind = "issued" | "self_serve";
+
+/**
+ * 決済の状態。live (= 1 対象 1 本を DB が保証する側) は pending / paid の 2 値で、
+ * refunded は部分 UNIQUE の外 = 返金後の再発行を許す。
+ */
+export type PaymentStatus =
+  | "pending"
+  | "paid"
+  | "expired"
+  | "canceled"
+  | "failed"
+  | "refunded";
+
+/**
+ * 後続作用の実行状態。'held' は人の裁定待ち (canceled→paid 救済 — §5-4) で、
+ * cron の自動 claim 対象 (pending / failed) から構造的に外れる。
+ */
+export type PaymentEffectsStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "failed"
+  | "held";
+
+/** 決済まわりの LINE 通知の種別 */
+export type PaymentNotificationKind = "link" | "reminder" | "paid" | "expired";
+
+/** 通知の宛先単位の結果 (juku_notifications と同型) */
+export type PaymentNotificationResult =
+  | "sending"
+  | "success"
+  | "failed"
+  | "unknown";
+
+export interface PaymentPurpose {
+  code: string;
+  name: string;
+  defaultAmount: number;
+  currency: string;
+  kind: PaymentPurposeKind;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface Payment {
+  id: string;
+  purpose: string;
+  /** purpose ごとに解決先が変わる polymorphic な対象 id (juku_tuition = 応募 id) */
+  targetId: string;
+  lineAccountId: string;
+  friendId: string | null;
+  amount: number;
+  currency: string;
+  status: PaymentStatus;
+  dueAt: string;
+  stripeSessionId: string | null;
+  stripeSessionUrl: string | null;
+  sessionExpiresAt: string | null;
+  sessionSeq: number;
+  sessionClaimedAt: string | null;
+  stripePaymentIntent: string | null;
+  stripeChargeId: string | null;
+  livemode: number | null;
+  paidAt: string | null;
+  refundedAt: string | null;
+  refundedAmount: number | null;
+  sessionCheckedAt: string | null;
+  expiredAt: string | null;
+  canceledAt: string | null;
+  effectsStatus: PaymentEffectsStatus;
+  effectsClaimedAt: string | null;
+  effectsAttempts: number;
+  effectsError: string | null;
+  integrityError: string | null;
+  rev: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentLink {
+  token: string;
+  purpose: string;
+  targetId: string;
+  revoked: boolean;
+  openCount: number;
+  lastOpenAt: string | null;
+  createdAt: string;
+}
+
+export interface PaymentNotification {
+  id: string;
+  paymentId: string;
+  kind: PaymentNotificationKind;
+  result: PaymentNotificationResult;
+  sentFriendId: string | null;
+  sentLineUserId: string | null;
+  renderedContent: string | null;
+  messagesLogId: string | null;
+  failureReason: string | null;
+  rev: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StripeCustomer {
+  friendId: string;
+  /** test / live の Customer 対応を同時に保持するためキーの一部 (§6-4) */
+  livemode: number;
+  stripeCustomerId: string;
+  createdAt: string;
 }
 
 // -----------------------------------------------------------------------------

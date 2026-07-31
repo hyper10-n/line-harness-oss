@@ -44,6 +44,7 @@ export * from './juku-diagnosis';
 export * from './juku-seminar';
 export * from './juku-milestones';
 export * from './juku-funnel-dashboard';
+export * from './payments';
 
 /**
  * Thin wrapper around D1Database.
